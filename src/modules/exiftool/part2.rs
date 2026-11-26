@@ -816,18 +816,59 @@ pub fn get8s(it: &mut Interp, a: Vec<Value>, w: Want) -> ER<Vec<Value>> {
     do_unpack_std(it, with_args(vec![pl::s("c")], a), w)
 }
 pub fn get8u(it: &mut Interp, a: Vec<Value>, w: Want) -> ER<Vec<Value>> {
+    if let Some(v) = read_uint(it, &a, b'C', 1) {
+        return ret(v);
+    }
     do_unpack_std(it, with_args(vec![pl::s("C")], a), w)
+}
+
+/// Get8u/Get16u/Get32u in the usual case, a byte string with the bytes
+/// asked for within it: the number read from the bytes in the order
+/// %unpackStd says (`n`/`N` big-endian, `v`/`V` little-endian), what
+/// `unpack("x$pos$fmt", $$dataPt)` gives. None for anything else (an offset
+/// past the end, which unpack reports, a character string...): the unpack.
+fn read_uint(it: &mut Interp, a: &[Value], t: u8, size: usize) -> Option<Value> {
+    let big = match &pkg_hash(it, "Image::ExifTool::unpackStd").get([t]).to_bytes()[..] {
+        b"C" => true,
+        b"n" | b"N" => true,
+        b"v" | b"V" => false,
+        _ => return None,
+    };
+    let data = match a.first()? {
+        r @ (Value::ScalarRef(_) | Value::LvRef(_)) => pl::sderef(r).ok()?,
+        _ => return None,
+    };
+    let Value::Str(bytes) = &data else { return None };
+    // (the offset as `x$pos` takes it: a whole number, as a number or as its
+    // digits; anything else to unpack)
+    let pos = match a.get(1) {
+        None | Some(Value::Undef) => 0,
+        Some(Value::Int(p @ 0..)) => *p as usize,
+        Some(Value::UInt(p)) => usize::try_from(*p).ok()?,
+        Some(Value::Num(f)) if f.fract() == 0.0 && *f >= 0.0 && *f < 1e15 => *f as usize,
+        Some(Value::Str(s)) if !s.is_empty() && s.len() <= 15 && s.iter().all(u8::is_ascii_digit) => s.iter().fold(0usize, |v, d| v * 10 + (d - b'0') as usize),
+        _ => return None,
+    };
+    let b = bytes.get(pos..pos.checked_add(size)?)?;
+    let v = if big { b.iter().fold(0u64, |v, &x| v << 8 | x as u64) } else { b.iter().rev().fold(0u64, |v, &x| v << 8 | x as u64) };
+    Some(Value::Int(v as i64))
 }
 pub fn get16s(it: &mut Interp, a: Vec<Value>, w: Want) -> ER<Vec<Value>> {
     do_unpack(it, with_args(vec![n(2), pl::s("s")], a), w)
 }
 pub fn get16u(it: &mut Interp, a: Vec<Value>, w: Want) -> ER<Vec<Value>> {
+    if let Some(v) = read_uint(it, &a, b'S', 2) {
+        return ret(v);
+    }
     do_unpack_std(it, with_args(vec![pl::s("S")], a), w)
 }
 pub fn get32s(it: &mut Interp, a: Vec<Value>, w: Want) -> ER<Vec<Value>> {
     do_unpack(it, with_args(vec![n(4), pl::s("l")], a), w)
 }
 pub fn get32u(it: &mut Interp, a: Vec<Value>, w: Want) -> ER<Vec<Value>> {
+    if let Some(v) = read_uint(it, &a, b'L', 4) {
+        return ret(v);
+    }
     do_unpack_std(it, with_args(vec![pl::s("L")], a), w)
 }
 pub fn get_float(it: &mut Interp, a: Vec<Value>, w: Want) -> ER<Vec<Value>> {

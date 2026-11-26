@@ -41,12 +41,21 @@ pub enum Flow {
 
 pub type ER<T> = Result<T, Flow>;
 
-thread_local! {
+/// The running code's place and perl's call stack, kept together: a call
+/// moves both, in one access.
+struct Frames {
     /// Where the running Perl code is: its file (the script, a required
     /// file, `(eval N)`) and the line of its current statement; no file
     /// while a native runs (its perl location, in a module's source, is not
     /// known).
-    static LOCATION: RefCell<(Option<Rc<str>>, u32)> = const { RefCell::new((None, 1)) };
+    loc: (Option<Rc<str>>, u32),
+    /// perl's call stack for `caller`: per sub call, the caller's package,
+    /// file and line, and the sub's name.
+    callers: Vec<CallerFrame>,
+}
+
+thread_local! {
+    static FRAMES: RefCell<Frames> = const { RefCell::new(Frames { loc: (None, 1), callers: Vec::new() }) };
 }
 
 thread_local! {
@@ -75,7 +84,7 @@ pub(crate) fn set_last_read(h: &io::HandleRc, chunk: bool) {
 /// perl's " at FILE line N.\n" for a die or warn without a newline, with
 /// ", <FH> line M" when a handle has been read from (and not closed).
 pub fn location_suffix() -> String {
-    let at = LOCATION.with(|l| match &*l.borrow() {
+    let at = FRAMES.with(|f| match &f.borrow().loc {
         (Some(f), line) => format!(" at {f} line {line}"),
         (None, _) => " at (eval) line 1".to_string(),
     });
@@ -95,22 +104,16 @@ pub fn location_suffix() -> String {
 
 /// `pl::at`: the line of the Perl statement a native is at.
 pub fn set_line(line: u32) {
-    LOCATION.with(|l| l.borrow_mut().1 = line);
+    FRAMES.with(|f| f.borrow_mut().loc.1 = line);
 }
 
 /// One `caller` frame: the caller's package, file and line, and the sub's name.
 pub type CallerFrame = (Rc<str>, Option<Rc<str>>, u32, Rc<str>);
 
-thread_local! {
-    /// perl's call stack for `caller`: per sub call, the caller's package,
-    /// file and line, and the sub's name.
-    static CALLERS: RefCell<Vec<CallerFrame>> = const { RefCell::new(Vec::new()) };
-}
-
 /// `caller(level)`: the caller's package, file, line and the sub's name.
 pub fn caller_frame(level: usize) -> Option<CallerFrame> {
-    CALLERS.with(|c| {
-        let c = c.borrow();
+    FRAMES.with(|f| {
+        let c = &f.borrow().callers;
         c.len().checked_sub(level + 1).map(|i| c[i].clone())
     })
 }
@@ -132,24 +135,36 @@ pub fn here_at() -> String {
     format!(" at {} line {line}\n", file.as_deref().unwrap_or("-"))
 }
 
-/// A frame of `caller`: the calling package and location (the current one,
-/// read by the caller), and the sub called.
-fn push_caller_at(package: &Rc<str>, sub: Rc<str>, (file, line): (Option<Rc<str>>, u32)) {
-    CALLERS.with(|c| c.borrow_mut().push((package.clone(), file, line, sub)));
+/// A sub call starts: its `caller` frame pushed (the calling package, the
+/// current location, the sub), and the location moved to what `at` makes
+/// of the current one, if anything. Returns the location to put back.
+fn enter_frame(package: &Rc<str>, sub: Rc<str>, at: impl FnOnce(&(Option<Rc<str>>, u32)) -> Option<(Option<Rc<str>>, u32)>) -> (Option<Rc<str>>, u32) {
+    FRAMES.with(|f| {
+        let mut f = f.borrow_mut();
+        let saved = f.loc.clone();
+        f.callers.push((package.clone(), saved.0.clone(), saved.1, sub));
+        if let Some(loc) = at(&saved) {
+            f.loc = loc;
+        }
+        saved
+    })
 }
 
-fn pop_caller() {
-    CALLERS.with(|c| {
-        c.borrow_mut().pop();
-    });
+/// The sub call ends: its frame popped, the location put back.
+fn leave_frame(saved: (Option<Rc<str>>, u32)) {
+    FRAMES.with(|f| {
+        let mut f = f.borrow_mut();
+        f.callers.pop();
+        f.loc = saved;
+    })
 }
 
 fn location() -> (Option<Rc<str>>, u32) {
-    LOCATION.with(|l| l.borrow().clone())
+    FRAMES.with(|f| f.borrow().loc.clone())
 }
 
 fn set_location(loc: (Option<Rc<str>>, u32)) {
-    LOCATION.with(|l| *l.borrow_mut() = loc);
+    FRAMES.with(|f| f.borrow_mut().loc = loc);
 }
 
 pub fn die<T>(msg: impl Into<String>) -> ER<T> {
@@ -225,6 +240,24 @@ pub struct Scope {
 impl Scope {
     pub fn new(parent: Option<Rc<Scope>>) -> Rc<Scope> {
         Rc::new(Scope { vars: RefCell::new(Vec::new()), parent })
+    }
+
+    /// A scope below `parent` made anew from `spare` when that is one below
+    /// it that nothing else holds (no closure kept it): its variables gone,
+    /// its room kept. Otherwise a new one.
+    pub fn renewed(spare: Option<Rc<Scope>>, parent: &Rc<Scope>) -> Rc<Scope> {
+        match spare {
+            Some(s) if Rc::strong_count(&s) == 1 && s.parent.as_ref().is_some_and(|p| Rc::ptr_eq(p, parent)) => {
+                s.clear();
+                s
+            }
+            _ => Scope::new(Some(parent.clone())),
+        }
+    }
+
+    /// Forget the scope's variables (its room kept).
+    pub fn clear(&self) {
+        self.vars.borrow_mut().clear();
     }
 
     pub fn declare(&self, sigil: u8, name: &str, b: Binding) {
@@ -1461,16 +1494,12 @@ impl Interp {
                 // a native that ports one of ExifTool's subs runs at that
                 // sub's location (pl::at moves the line); others (perl's own
                 // modules) keep their caller's, as XS and Carp report it
-                let saved_loc = location();
-                push_caller_at(&self.package, name.clone(), saved_loc.clone());
-                if let Some((file, line)) = self.native_location(name) {
-                    set_location((Some(file), line));
-                }
+                let at = self.native_location(name);
+                let saved_loc = enter_frame(&self.package, name.clone(), |_| at.map(|(file, line)| (Some(file), line)));
                 let saved_warn = WARNINGS_ON.with(|w| w.replace(None));
                 let r = f(self, args, want).map(|v| fit(v, want));
                 WARNINGS_ON.with(|w| w.set(saved_warn));
-                pop_caller();
-                set_location(saved_loc);
+                leave_frame(saved_loc);
                 self.alias_frames.pop();
                 if traced {
                     self.trace_depth -= 1;
@@ -1499,13 +1528,10 @@ impl Interp {
                     self.trace_write(&line);
                     self.trace_depth += 1;
                 }
-                let saved_loc = location();
-                push_caller_at(&self.package, sub.name.clone().unwrap_or_else(|| Rc::from("main::__ANON__")), saved_loc.clone());
-                let file = self.sub_files.get(&(Rc::as_ptr(sub) as usize)).cloned().or_else(|| saved_loc.0.clone());
-                set_location((file, saved_loc.1));
+                let sub_file = self.sub_files.get(&(Rc::as_ptr(sub) as usize)).cloned();
+                let saved_loc = enter_frame(&self.package, sub.name.clone().unwrap_or_else(|| Rc::from("main::__ANON__")), |cur| Some((sub_file.or_else(|| cur.0.clone()), cur.1)));
                 let r = self.call_perl(sub, scope, arr, want);
-                pop_caller();
-                set_location(saved_loc);
+                leave_frame(saved_loc);
                 if traced {
                     self.trace_depth -= 1;
                     let res = match (&r, want) {
@@ -1856,7 +1882,7 @@ impl Interp {
             Stmt::SubDef(_) => Ok(vec![]),
             Stmt::Label(_) => Ok(vec![]),
             Stmt::Line(n) => {
-                LOCATION.with(|l| l.borrow_mut().1 = *n);
+                FRAMES.with(|f| f.borrow_mut().loc.1 = *n);
                 Ok(vec![])
             }
             Stmt::Warnings(on) => {

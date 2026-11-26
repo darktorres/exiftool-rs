@@ -606,6 +606,10 @@ pub mod indexmap_lite {
         utf8_keys: Option<Box<rustc_hash::FxHashSet<Rc<[u8]>>>>,
         /// The text of a reference to this hash, once made (`Value::to_bytes`).
         pub ref_text: RefText,
+        /// Counts the changes to the entries (a key set, removed, or a value
+        /// handed out to be changed): a result worked out from them holds
+        /// while this is the same, for this hash (`version`).
+        version: u64,
     }
 
     /// The most keys a hash holds without its index.
@@ -652,7 +656,12 @@ pub mod indexmap_lite {
             if indexed {
                 index.reserve(n);
             }
-            IndexMap { slots: Vec::with_capacity(n), index, indexed, holes: 0, blessed: None, utf8_keys: None, ref_text: RefText::default() }
+            IndexMap { slots: Vec::with_capacity(n), index, indexed, holes: 0, blessed: None, utf8_keys: None, ref_text: RefText::default(), version: 0 }
+        }
+
+        /// The count of changes to the entries (see the field).
+        pub fn version(&self) -> u64 {
+            self.version
         }
 
         /// The slot of key `k`.
@@ -681,6 +690,7 @@ pub mod indexmap_lite {
 
         /// Note that key `k` (the UTF-8 form) is a character string's.
         pub fn mark_utf8(&mut self, k: &[u8]) {
+            self.version += 1;
             self.utf8_keys.get_or_insert_with(Default::default).insert(Rc::from(k));
         }
 
@@ -698,6 +708,7 @@ pub mod indexmap_lite {
         }
 
         pub fn insert(&mut self, k: &[u8], v: Value) {
+            self.version += 1;
             if let Some(i) = self.find(k) {
                 if let Some((_, slot)) = &mut self.slots[i] {
                     *slot = v;
@@ -715,6 +726,7 @@ pub mod indexmap_lite {
         }
 
         pub fn get_mut(&mut self, k: &[u8]) -> Option<&mut Value> {
+            self.version += 1;
             match self.find(k) {
                 Some(i) => self.slots[i].as_mut().map(|(_, v)| v),
                 None => None,
@@ -733,6 +745,7 @@ pub mod indexmap_lite {
         }
 
         pub fn clear(&mut self) {
+            self.version += 1;
             self.slots.clear();
             self.index.clear();
             self.indexed = false;
@@ -746,6 +759,7 @@ pub mod indexmap_lite {
 
         pub fn remove(&mut self, k: &[u8]) -> Option<Value> {
             let i = self.find(k)?;
+            self.version += 1;
             if self.indexed {
                 self.index.remove(k);
             }

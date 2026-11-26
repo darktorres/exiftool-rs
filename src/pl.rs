@@ -90,6 +90,8 @@ pub fn num_eq(a: &Value, b: &Value) -> bool {
 pub fn str_eq(a: &Value, b: &str) -> bool {
     match a {
         Value::UStr(s) if !b.is_ascii() => &s[..] == crate::perl::utf8::upgrade(b.as_bytes()).as_slice(),
+        // (compared where it is: to_bytes is its own bytes)
+        Value::Str(s) => &s[..] == b.as_bytes(),
         _ => &a.to_bytes()[..] == b.as_bytes(),
     }
 }
@@ -192,6 +194,14 @@ impl Re {
 
     /// `$s =~ /re/`: the captures of the first match.
     pub fn m(&self, subject: &Value) -> Option<Caps> {
+        // (a byte string matched where it is, without cloning it or the
+        // pattern: `on` for the others)
+        if let Value::Str(b) = subject {
+            return match self.0.match_at(b, 0) {
+                Ok(Some(sp)) => Some(caps(b, &sp, self.0.utf)),
+                _ => None,
+            };
+        }
         let (re, b) = self.on(subject);
         match re.match_at(&b, 0) {
             Ok(Some(sp)) => Some(caps(&b, &sp, re.utf)),
@@ -202,6 +212,9 @@ impl Re {
     /// Whether it matches (no captures made: a test, not a match that
     /// sets $1...).
     pub fn is_match(&self, subject: &Value) -> bool {
+        if let Value::Str(b) = subject {
+            return self.0.is_match(b);
+        }
         let (re, b) = self.on(subject);
         re.is_match(&b)
     }
@@ -452,6 +465,16 @@ pub fn join(sep: &str, items: &[Value]) -> Value {
 }
 
 fn change_case(v: &Value, case: crate::perl::utf8::Case) -> Value {
+    use crate::perl::utf8::Case;
+    // a byte string lowered or raised: ASCII's rules, the result made in
+    // place in its Rc (one allocation, not a Vec copied into one)
+    if let Value::Str(s) = v {
+        match case {
+            Case::Lower | Case::Fold => return Value::Str(s.iter().map(u8::to_ascii_lowercase).collect()),
+            Case::Upper => return Value::Str(s.iter().map(u8::to_ascii_uppercase).collect()),
+            _ => {}
+        }
+    }
     let (b, utf8) = v.str_form();
     Value::string(crate::perl::utf8::change_case(&b, utf8, case), utf8)
 }

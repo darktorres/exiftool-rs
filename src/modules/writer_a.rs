@@ -1045,6 +1045,57 @@ impl ConvPattern {
     }
 }
 
+/// The results of ReverseLookup, by the conversion hash (held weakly: the
+/// entry fails once the hash is gone, whatever reuses its address), the
+/// count of changes of it and of %ignorePrintConv (`Hash::version`), and the
+/// value looked up. A result depends on nothing else when it called no
+/// OTHER code and no value of the hash is one whose text can change while
+/// the hash does not (a reference to a scalar, a handle): only those are
+/// kept. The conversion hashes are ExifTool's tables: the same printed
+/// values come back file after file.
+struct LookupMemo;
+
+/// (the hash's address and change count, %ignorePrintConv's change count,
+/// the value's bytes and whether a character string)
+type LookupKey = (usize, u64, u64, Rc<[u8]>, bool);
+
+thread_local! {
+    static LOOKUPS: RefCell<rustc_hash::FxHashMap<LookupKey, (std::rc::Weak<RefCell<crate::perl::value::Hash>>, Value, Value)>> = Default::default();
+}
+
+impl LookupMemo {
+    /// (the most results kept: the cache starts over when full)
+    const MAX: usize = 1 << 14;
+
+    fn key(conv: &Value, ignore: &Value, val: &Value) -> Option<(LookupKey, std::rc::Weak<RefCell<crate::perl::value::Hash>>)> {
+        let (Value::HashRef(h), Value::HashRef(i)) = (conv, ignore) else { return None };
+        let (bytes, chars) = match val {
+            Value::Str(s) => (s.clone(), false),
+            Value::UStr(s) => (s.clone(), true),
+            Value::Int(_) | Value::UInt(_) | Value::Num(_) => (val.to_bytes(), false),
+            _ => return None,
+        };
+        Some(((Rc::as_ptr(h) as usize, h.borrow().version(), i.borrow().version(), bytes, chars), Rc::downgrade(h)))
+    }
+
+    fn get((key, hash): &(LookupKey, std::rc::Weak<RefCell<crate::perl::value::Hash>>)) -> Option<(Value, Value)> {
+        LOOKUPS.with(|m| match m.borrow().get(key) {
+            Some((w, v, multi)) if w.ptr_eq(hash) && w.strong_count() > 0 => Some((v.clone(), multi.clone())),
+            _ => None,
+        })
+    }
+
+    fn set((key, hash): (LookupKey, std::rc::Weak<RefCell<crate::perl::value::Hash>>), val: &Value, multi: &Value) {
+        LOOKUPS.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= Self::MAX {
+                m.clear();
+            }
+            m.insert(key, (hash, val.clone(), multi.clone()));
+        })
+    }
+}
+
 pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Value>> {
     let (mut val, conv) = (arg(&a, 0), arg(&a, 1));
     if val.is_undef() {
@@ -1058,6 +1109,13 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
             val = hex(&cap(&c, 1)); // convert hex value
         }
     } else {
+        // the same value looked up in the same, unchanged hash: the result of
+        // last time (see LookupMemo)
+        let ignore_print_conv = my_hash(it, "ignorePrintConv");
+        let memo_key = LookupMemo::key(&conv, &ignore_print_conv, &val);
+        if let Some((v, m)) = memo_key.as_ref().and_then(LookupMemo::get) {
+            return if want == Want::List { Ok(vec![v, m]) } else { ret(v) };
+        }
         let mut qval = val.clone();
         re(r"\s+$", "").subst(&mut qval, false, |_| Vec::new()); // remove trailing whitespace
         let qbytes = qval.to_bytes();
@@ -1074,8 +1132,7 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
             ConvPattern::new(ConvMatch::Prefix, mk("^(?i)", ""), &qbytes),    // beginning of string
             ConvPattern::new(ConvMatch::Substring, mk("(?i)", ""), &qbytes),  // substring
         ];
-        // hash entries to ignore in reverse lookup
-        let ignore_print_conv = my_hash(it, "ignorePrintConv");
+        // (hash entries to ignore in reverse lookup: ignore_print_conv above)
         let mut found = false;
         let mut matches: i64 = 0;
         // the hash's entries, each value's form known once for the four
@@ -1124,10 +1181,12 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
                 break 'pat;
             }
         }
+        let mut called = false;
         if !found {
             // call OTHER conversion routine if available
             let other = conv.get("OTHER");
             if other.truthy() {
+                called = true;
                 let h = set_warning_ref(it);
                 val = pl::local_sig_warn(it, h, |it| {
                     it.set_scalar(EVAL_WARNING, Value::Undef);
@@ -1138,6 +1197,12 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
             }
             if matches > 1 {
                 multi = n(1);
+            }
+        }
+        // (a result that called no code, from values whose text is fixed)
+        if let Some(k) = memo_key {
+            if !called && entries.iter().all(|(_, v, _)| !matches!(v, Value::ScalarRef(_) | Value::LvRef(_) | Value::Handle(_))) {
+                LookupMemo::set(k, &val, &multi);
             }
         }
     }
@@ -1804,14 +1869,27 @@ pub fn get_all_groups(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
 /// scope, inside Writer.pl's file scope; `extra` declares more (arrays,
 /// hashes). The variables get back the values the code left in them.
 fn eval_vars(it: &mut Interp, code: &Value, vars: &mut [(&str, &mut Value)], extra: impl FnOnce(&Rc<Scope>), want: Want) -> ER<Value> {
-    let scope = Scope::new(Some(writer_scope(it)));
+    thread_local! {
+        /// The scope of the last eval_vars, kept for the next one when
+        /// nothing else holds it (Scope::renewed).
+        static SPARE: RefCell<Option<Rc<Scope>>> = const { RefCell::new(None) };
+    }
+    let parent = writer_scope(it);
+    let scope = Scope::renewed(SPARE.with(|s| s.borrow_mut().take()), &parent);
     let cells: Vec<Cell> = vars.iter().map(|(name, v)| scope.scalar(name, (**v).clone())).collect();
     extra(&scope);
-    let r = eval_in(it, code, &scope, want)?;
-    for ((_, v), c) in vars.iter_mut().zip(cells) {
-        **v = c.borrow().clone();
+    let r = eval_in(it, code, &scope, want);
+    if r.is_ok() {
+        for ((_, v), c) in vars.iter_mut().zip(cells) {
+            **v = c.borrow().clone();
+        }
     }
-    Ok(r)
+    // (kept empty, its variables let go now, when nothing else holds it)
+    if Rc::strong_count(&scope) == 1 {
+        scope.clear();
+        SPARE.with(|s| *s.borrow_mut() = Some(scope));
+    }
+    r
 }
 
 /// Get new value(s) for tag

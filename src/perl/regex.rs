@@ -18,6 +18,13 @@ pub struct PerlRegex {
     re: pcre2::bytes::Regex,
     /// A pattern simple enough to be tested without PCRE2 (`Simple`).
     simple: Option<Simple>,
+    /// A pattern whose captures are found without PCRE2 (`Split`).
+    split: Option<Split>,
+    /// For a pattern `simple` or `split` handle (which PCRE2 then matches
+    /// rarely or never): `re` was built without JIT, and this is its text,
+    /// to build the JIT version the first time PCRE2 matches with it.
+    deferred_jit: Option<String>,
+    jit: std::cell::OnceCell<pcre2::bytes::Regex>,
     /// Number of capture groups (without group 0).
     pub groups: usize,
     /// Named groups and their index, for `%+`.
@@ -159,6 +166,32 @@ fn build_jit(pattern: &[u8], pat_utf8: bool, flags: &str, utf: bool, jit: bool) 
         prefix.push_str("(?xx)");
     }
     let text = format!("{prefix}{}", to_pcre_pattern(&fixed, pat_utf8));
+    let simple = if utf { None } else { Simple::of(pattern, flags) };
+    let split = if utf { None } else { Split::of(pattern, flags) };
+    // (JIT compiled now, unless PCRE2 is not likely to match with it: then on
+    // the first match it makes, before which no match frames are kept)
+    let defer = jit && (simple.is_some() || split.is_some());
+    let re = pcre_build(&text, flags, utf, jit && !defer).map_err(|e| perl_message_at(pattern, &e, prefix.len()))?;
+    let names = re.capture_names().to_vec();
+    let groups = re.captures_len().saturating_sub(1);
+    // (the hand matcher's groups must be the pattern's)
+    let split = split.filter(|s| s.groups() == groups);
+    Ok(Rc::new(PerlRegex {
+        re,
+        simple,
+        split,
+        deferred_jit: defer.then_some(text),
+        jit: std::cell::OnceCell::new(),
+        groups,
+        names,
+        utf,
+        source: pattern.to_vec(),
+        flags: flags.to_string(),
+        locs: RefCell::new(None),
+    }))
+}
+
+fn pcre_build(text: &str, flags: &str, utf: bool, jit: bool) -> Result<pcre2::bytes::Regex, pcre2::Error> {
     let mut b = pcre2::bytes::RegexBuilder::new();
     b.caseless(flags.contains('i'))
         .multi_line(flags.contains('m'))
@@ -167,11 +200,129 @@ fn build_jit(pattern: &[u8], pat_utf8: bool, flags: &str, utf: bool, jit: bool) 
         .utf(utf)
         .ucp(utf)
         .jit_if_available(jit);
-    let re = b.build(&text).map_err(|e| perl_message_at(pattern, &e, prefix.len()))?;
-    let names = re.capture_names().to_vec();
-    let groups = re.captures_len().saturating_sub(1);
-    let simple = if utf { None } else { Simple::of(pattern, flags) };
-    Ok(Rc::new(PerlRegex { re, simple, groups, names, utf, source: pattern.to_vec(), flags: flags.to_string(), locs: RefCell::new(None) }))
+    b.build(text)
+}
+
+/// A group of `Split`: `.*`, `.+`, `.*?` or `.+?`.
+#[derive(Debug, Clone, Copy)]
+struct Any {
+    /// At least one character (`+`).
+    one: bool,
+    /// As few as possible (`?`).
+    lazy: bool,
+}
+
+/// A pattern with captures found by hand: `^?(ANY)LITERAL(ANY)?`, ANY one
+/// of `.*`, `.+`, `.*?`, `.+?` (`^(.*):(.+)`, `(.+?):(.*)`, `(.*)\[(.*)\]`
+/// is not one: its second literal), or `\((\d+)\)$`. Without `s`, `.` is not
+/// a newline: a subject with one goes to PCRE2.
+#[derive(Debug)]
+enum Split {
+    Around { anchored: bool, first: Any, lit: Vec<u8>, second: Option<Any>, dotall: bool },
+    NumberInParens,
+}
+
+impl Split {
+    fn of(pattern: &[u8], flags: &str) -> Option<Split> {
+        if flags.chars().any(|c| c != 's' && c != 'g' && c != 'o') || !pattern.is_ascii() {
+            return None;
+        }
+        if pattern == br"\((\d+)\)$" {
+            return Some(Split::NumberInParens);
+        }
+        let (anchored, p) = match pattern.strip_prefix(b"^") {
+            Some(r) => (true, r),
+            None => (false, pattern),
+        };
+        let (first, p) = Self::any(p)?;
+        // the literal: up to a `(` that starts the second group, or the end
+        let cut = p.iter().position(|&c| c == b'(').unwrap_or(p.len());
+        let lit = Simple::literal(&p[..cut]).filter(|l| !l.is_empty())?;
+        let second = if cut == p.len() {
+            None
+        } else {
+            let (g, rest) = Self::any(&p[cut..])?;
+            if !rest.is_empty() {
+                return None;
+            }
+            Some(g)
+        };
+        Some(Split::Around { anchored, first, lit, second, dotall: flags.contains('s') })
+    }
+
+    /// A leading `(.*)`, `(.+)`, `(.*?)` or `(.+?)`, and what follows it.
+    fn any(p: &[u8]) -> Option<(Any, &[u8])> {
+        for (text, one, lazy) in [(&b"(.*?)"[..], false, true), (b"(.+?)", true, true), (b"(.*)", false, false), (b"(.+)", true, false)] {
+            if let Some(rest) = p.strip_prefix(text) {
+                return Some((Any { one, lazy }, rest));
+            }
+        }
+        None
+    }
+
+    fn groups(&self) -> usize {
+        match self {
+            Split::Around { second, .. } => 1 + usize::from(second.is_some()),
+            Split::NumberInParens => 1,
+        }
+    }
+
+    /// The spans of the match from `start`, as PCRE2 finds them: Some(None)
+    /// for no match, None for a subject left to PCRE2.
+    fn match_at(&self, subject: &[u8], start: usize) -> Option<Option<Spans>> {
+        let s = &subject[start..];
+        match self {
+            Split::NumberInParens => {
+                // (`$` before a final newline: PCRE2's)
+                if s.last() == Some(&b'\n') {
+                    return None;
+                }
+                let Some(close) = s.len().checked_sub(1).filter(|&i| s[i] == b')') else { return Some(None) };
+                let digits = s[..close].iter().rev().take_while(|c| c.is_ascii_digit()).count();
+                if digits == 0 || close < digits + 1 || s[close - digits - 1] != b'(' {
+                    return Some(None);
+                }
+                let open = close - digits - 1;
+                Some(Some(vec![Some((start + open, start + s.len())), Some((start + open + 1, start + close))]))
+            }
+            Split::Around { anchored, first, lit, second, dotall } => {
+                if !dotall && s.contains(&b'\n') {
+                    return None;
+                }
+                // `^` matches at the start of the subject only
+                if *anchored && start > 0 {
+                    return Some(None);
+                }
+                let l = lit.len();
+                // where the literal may be: after the first group's minimum,
+                // with the second group's minimum after it
+                let ok = |p: usize| (!first.one || p >= 1) && second.is_none_or(|g| !g.one || p + l < s.len());
+                let found = |p: &usize| s[*p..].starts_with(lit) && ok(*p);
+                let p = if s.len() < l {
+                    None
+                } else if first.lazy {
+                    (0..=s.len() - l).find(found)
+                } else {
+                    (0..=s.len() - l).rev().find(found)
+                };
+                // (from the subject's start, the first group takes what comes
+                // before the literal: no later start finds a match where this
+                // one does not)
+                let Some(p) = p else { return Some(None) };
+                let mut spans = vec![None, Some((start, start + p))];
+                let end = match second {
+                    None => p + l,
+                    Some(g) => {
+                        let to = if !g.lazy { s.len() } else { p + l + usize::from(g.one) };
+                        spans.push(Some((start + p + l, start + to)));
+                        to
+                    }
+                };
+                spans[0] = Some((start, start + end));
+                Some(Some(spans))
+            }
+        }
+    }
 }
 
 /// A pattern whose test needs no regex engine: literal alternatives,
@@ -612,8 +763,12 @@ impl PerlRegex {
         if start > subject.len() {
             return Ok(None);
         }
-        let mut locs = self.locs.take().unwrap_or_else(|| self.re.capture_locations());
-        let r = match self.re.captures_read_at(&mut locs, subject, start) {
+        if let Some(r) = self.split.as_ref().and_then(|s| s.match_at(subject, start)) {
+            return Ok(r);
+        }
+        let re = self.engine();
+        let mut locs = self.locs.take().unwrap_or_else(|| re.capture_locations());
+        let r = match re.captures_read_at(&mut locs, subject, start) {
             Ok(Some(_)) => {
                 let spans = (0..=self.groups).map(|g| locs.get(g)).collect();
                 Ok(Some(spans))
@@ -631,7 +786,21 @@ impl PerlRegex {
         if let Some(s) = &self.simple {
             return s.is_match(subject);
         }
-        self.re.is_match(subject).unwrap_or(false)
+        if let Some(r) = self.split.as_ref().and_then(|s| s.match_at(subject, 0)) {
+            return r.is_some();
+        }
+        self.engine().is_match(subject).unwrap_or(false)
+    }
+
+    /// The compiled pattern PCRE2 matches with: `re`, or its JIT version
+    /// made now for a pattern whose JIT was deferred (`deferred_jit`). The
+    /// choice never changes once made, so `locs` always fits it.
+    fn engine(&self) -> &pcre2::bytes::Regex {
+        match &self.deferred_jit {
+            None => &self.re,
+            // (it compiled before, without JIT: so it does again)
+            Some(text) => self.jit.get_or_init(|| pcre_build(text, &self.flags, self.utf, true).or_else(|_| pcre_build(text, &self.flags, self.utf, false)).expect("compiled before")),
+        }
     }
 
     /// All non-overlapping matches from `start`, as perl's `/g` in list
