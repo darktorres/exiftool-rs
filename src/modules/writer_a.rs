@@ -20,6 +20,8 @@ const ADV_FMT_SELF: &str = "Image::ExifTool::advFmtSelf";
 /// The package of Writer.pl's file lexicals (`my %tiffMap`...), as the
 /// loader keeps them for a required .pl file.
 const MY: &str = "Image::ExifTool::<my:Writer.pl>::";
+/// `MY` without its trailing `::`, for `Interp::package_global`.
+const MY_PKG: &str = "Image::ExifTool::<my:Writer.pl>";
 
 // ---- local helpers (Perl operations the shared helpers do not cover) ----
 
@@ -44,7 +46,7 @@ fn s(x: &str) -> Value {
 
 /// A file lexical hash of Writer.pl (`my %name`).
 fn my_hash(it: &mut Interp, name: &str) -> Value {
-    match it.global(b'%', &format!("{MY}{name}")) {
+    match it.package_global(b'%', MY_PKG, name) {
         Binding::Hash(h) => Value::HashRef(h),
         _ => unreachable!(),
     }
@@ -52,7 +54,7 @@ fn my_hash(it: &mut Interp, name: &str) -> Value {
 
 /// A file lexical array of Writer.pl (`my @name`).
 fn my_array(it: &mut Interp, name: &str) -> Value {
-    match it.global(b'@', &format!("{MY}{name}")) {
+    match it.package_global(b'@', MY_PKG, name) {
         Binding::Array(a) => Value::ArrayRef(a),
         _ => unreachable!(),
     }
@@ -60,20 +62,17 @@ fn my_array(it: &mut Interp, name: &str) -> Value {
 
 /// A file lexical scalar of Writer.pl (`my $name`).
 fn my_scalar(it: &mut Interp, name: &str) -> Cell {
-    match it.global(b'$', &format!("{MY}{name}")) {
+    match it.package_global(b'$', MY_PKG, name) {
         Binding::Scalar(c) => c,
         _ => unreachable!(),
     }
 }
 
 /// A scope holding Writer.pl's file lexicals, as the outer scope of its
-/// eval sites (the code sees them as perl's eval does).
-fn writer_scope(it: &Interp) -> Rc<Scope> {
-    let scope = Scope::new(None);
-    for (sigil, name, b) in it.globals_with_prefix(MY) {
-        scope.declare(sigil, &name[MY.len()..], b);
-    }
-    scope
+/// eval sites (the code sees them as perl's eval does). Shared between the
+/// sites (runtime::lexical_scope): each puts a scope of its own below it.
+fn writer_scope(it: &mut Interp) -> Rc<Scope> {
+    crate::runtime::lexical_scope(it, MY)
 }
 
 
@@ -991,6 +990,66 @@ fn get_new_value_nvh(it: &mut Interp, self_: &Value, tag: Value, nv_hash: &mut V
 /// Reverse hash lookup
 /// Inputs: 0) value, 1) hash reference
 /// Returns: Hash key or undef if not found (plus flag for multiple matches in list context)
+/// Which of ReverseLookup's four patterns (`^\Q$qval\E$`, then with `(?i)`,
+/// then without the `$`, then without the `^` either).
+#[derive(Clone, Copy)]
+enum ConvMatch {
+    Exact,
+    Caseless,
+    Prefix,
+    Substring,
+}
+
+/// One of ReverseLookup's patterns, tested against the values of a
+/// conversion hash. A value that is an ASCII byte string, against an ASCII
+/// `$qval` (nearly every one), is tested by comparing bytes, which gives the
+/// regex's result: a quoted literal, `(?i)` folding ASCII letters only, `$`
+/// matching at the end or before a final newline. Any other value goes
+/// through PCRE2, compiled the first time one does.
+struct ConvPattern {
+    kind: ConvMatch,
+    /// The pattern's text, as perl builds it.
+    text: Vec<u8>,
+    /// `$qval` unquoted, when it is ASCII.
+    ascii: Option<Rc<[u8]>>,
+    re: Option<pl::Re>,
+}
+
+impl ConvPattern {
+    fn new(kind: ConvMatch, text: Vec<u8>, qval: &Rc<[u8]>) -> ConvPattern {
+        ConvPattern { kind, text, ascii: qval.is_ascii().then(|| qval.clone()), re: None }
+    }
+
+    /// Whether the pattern ends with `$` (exact or case-insensitive).
+    fn anchored_end(&self) -> bool {
+        matches!(self.kind, ConvMatch::Exact | ConvMatch::Caseless)
+    }
+
+    /// `$v =~ /$pattern/`
+    fn is_match(&mut self, v: &Value) -> ER<bool> {
+        if let (Some(q), Value::Str(s)) = (&self.ascii, v) {
+            if s.is_ascii() {
+                return Ok(Self::ascii_match(self.kind, q, s));
+            }
+        }
+        if self.re.is_none() {
+            self.re = Some(pl::re_dyn(&self.text, "")?);
+        }
+        Ok(self.re.as_ref().is_some_and(|r| r.is_match(v)))
+    }
+
+    fn ascii_match(kind: ConvMatch, q: &[u8], s: &[u8]) -> bool {
+        // `$`: the end, or before a newline that ends the string
+        let to_end = |eq: fn(&[u8], &[u8]) -> bool| eq(s, q) || s.strip_suffix(b"\n").is_some_and(|t| eq(t, q));
+        match kind {
+            ConvMatch::Exact => to_end(|a, b| a == b),
+            ConvMatch::Caseless => to_end(|a, b| a.eq_ignore_ascii_case(b)),
+            ConvMatch::Prefix => s.len() >= q.len() && s[..q.len()].eq_ignore_ascii_case(q),
+            ConvMatch::Substring => q.is_empty() || s.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q)),
+        }
+    }
+}
+
 pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Value>> {
     let (mut val, conv) = (arg(&a, 0), arg(&a, 1));
     if val.is_undef() {
@@ -1006,35 +1065,40 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
     } else {
         let mut qval = val.clone();
         re(r"\s+$", "").subst(&mut qval, false, |_| Vec::new()); // remove trailing whitespace
-        let q = crate::perl::regex::quotemeta(&qval.to_bytes());
+        let qbytes = qval.to_bytes();
+        let q = crate::perl::regex::quotemeta(&qbytes);
         let mk = |pre: &str, post: &str| -> Vec<u8> {
             let mut v = pre.as_bytes().to_vec();
             v.extend_from_slice(&q);
             v.extend_from_slice(post.as_bytes());
             v
         };
-        let patterns = [
-            mk("^", "$"),     // exact match
-            mk("^(?i)", "$"), // case-insensitive
-            mk("^(?i)", ""),  // beginning of string
-            mk("(?i)", ""),   // substring
+        let mut patterns = [
+            ConvPattern::new(ConvMatch::Exact, mk("^", "$"), &qbytes),        // exact match
+            ConvPattern::new(ConvMatch::Caseless, mk("^(?i)", "$"), &qbytes), // case-insensitive
+            ConvPattern::new(ConvMatch::Prefix, mk("^(?i)", ""), &qbytes),    // beginning of string
+            ConvPattern::new(ConvMatch::Substring, mk("(?i)", ""), &qbytes),  // substring
         ];
         // hash entries to ignore in reverse lookup
         let ignore_print_conv = my_hash(it, "ignorePrintConv");
         let mut found = false;
         let mut matches: i64 = 0;
-        'pat: for pattern in patterns.iter() {
-            let r = pl::re_dyn(pattern, "")?;
-            matches = values(&conv).iter().filter(|v| r.is_match(v)).count() as i64;
+        'pat: for pattern in patterns.iter_mut() {
+            matches = 0;
+            for v in values(&conv) {
+                if pattern.is_match(&v)? {
+                    matches += 1;
+                }
+            }
             if matches == 0 {
                 continue;
             }
             // multiple matches are bad unless they were exact
-            if matches > 1 && !pattern.ends_with(b"$") {
+            if matches > 1 && !pattern.anchored_end() {
                 // don't match entries that we should ignore
                 for k in keys(&ignore_print_conv) {
                     let cv = conv.get(k.to_bytes());
-                    if !cv.is_undef() && r.is_match(&cv) {
+                    if !cv.is_undef() && pattern.is_match(&cv)? {
                         matches -= 1;
                     }
                 }
@@ -1043,7 +1107,7 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
                 }
             }
             for k in sort_str(keys(&conv)) {
-                if !r.is_match(&conv.get(k.to_bytes())) || ignore_print_conv.get(k.to_bytes()).truthy() {
+                if !pattern.is_match(&conv.get(k.to_bytes()))? || ignore_print_conv.get(k.to_bytes()).truthy() {
                     continue;
                 }
                 val = k;

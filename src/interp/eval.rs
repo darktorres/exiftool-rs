@@ -492,17 +492,52 @@ struct Globals {
     topic: Option<Binding>,
     /// `$main::_`, the key `topic` stands for.
     topic_key: Rc<str>,
+    /// Counts the changes to the modules' file lexicals (`PKG::<my>::name`
+    /// variables): one created, rebound or removed. The memos made of
+    /// them (`Interp::lex_memo`, `Interp::scope_memo`) hold for one count.
+    lexicals_gen: u64,
 }
 
 impl Default for Globals {
     fn default() -> Self {
-        Globals { map: HashMap::default(), topic: None, topic_key: Rc::from(TOPIC_KEY) }
+        Globals { map: HashMap::default(), topic: None, topic_key: Rc::from(TOPIC_KEY), lexicals_gen: 0 }
     }
 }
 
 const TOPIC_KEY: &str = "$main::_";
 
+/// What names a file lexical's key: `$Image::ExifTool::<my>::x`,
+/// `%Image::ExifTool::<my:Writer.pl>::x` (a package name has no `<`).
+const LEXICAL_MARK: &str = "::<my";
+
+/// Whether `name` holds `pat`, for the name checks (`::`, `::<my`): a scan
+/// for the pattern's first byte. The general substring search (`str::contains`)
+/// sets up a searcher that costs more than these short names take to scan,
+/// and every package variable lookup and sub call makes such a check.
+#[inline]
+pub(crate) fn name_has(name: &str, pat: &str) -> bool {
+    let (s, p) = (name.as_bytes(), pat.as_bytes());
+    let Some((&first, rest)) = p.split_first() else { return true };
+    let mut i = 0;
+    while let Some(off) = s[i..].iter().position(|&b| b == first) {
+        let at = i + off;
+        if s[at + 1..].starts_with(rest) {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
+}
+
 impl Globals {
+    /// Note a change to the variable of key `k` if it is a file lexical.
+    #[inline]
+    fn note(&mut self, k: &str) {
+        if name_has(k, LEXICAL_MARK) {
+            self.lexicals_gen += 1;
+        }
+    }
+
     fn get(&self, k: &str) -> Option<&Binding> {
         if k == TOPIC_KEY {
             self.topic.as_ref()
@@ -523,6 +558,7 @@ impl Globals {
         if &*k == TOPIC_KEY {
             self.topic.replace(b)
         } else {
+            self.note(&k);
             self.map.insert(k, b)
         }
     }
@@ -531,6 +567,7 @@ impl Globals {
         if k == TOPIC_KEY {
             self.topic.take()
         } else {
+            self.note(k);
             self.map.remove(k)
         }
     }
@@ -576,10 +613,12 @@ pub struct Interp {
     /// differently in another package (prototypes, __PACKAGE__, names).
     cache: HashMap<Rc<str>, HashMap<Vec<u8>, Rc<Block>>>,
     /// The bindings of the modules' file lexicals (runtime::lexical) and
-    /// the scopes made of them (runtime::file_scope), kept between calls;
-    /// emptied when one of those variables is rebound (set_global).
-    pub lex_memo: HashMap<String, HashMap<String, Vec<(u8, Binding)>>>,
-    pub scope_memo: HashMap<String, Rc<Scope>>,
+    /// the scopes made of them (runtime::lexical_scope), kept between
+    /// calls; emptied when one of those variables was created, rebound or
+    /// removed since (`Globals::lexicals_gen` is no longer `memo_gen`).
+    lex_memo: HashMap<String, HashMap<String, Vec<(u8, Binding)>>>,
+    scope_memo: HashMap<String, Rc<Scope>>,
+    memo_gen: u64,
     pub package: Rc<str>,
     /// The last successful match of the current dynamic scope: blocks,
     /// subs and loops put back the one before them when they end.
@@ -789,7 +828,7 @@ pub(crate) fn joined<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
 /// Names that always live in `main::`.
 fn is_special_global(name: &str) -> bool {
     let Some(&first) = name.as_bytes().first() else { return true };
-    !(first.is_ascii_alphabetic()) && !name.contains("::")
+    !(first.is_ascii_alphabetic()) && !name_has(name, "::")
         || matches!(name, "ENV" | "INC" | "ARGV" | "STDIN" | "STDOUT" | "STDERR" | "_" | "ARGVOUT" | "SIG")
 }
 
@@ -806,6 +845,7 @@ impl Interp {
             cache: HashMap::default(),
             lex_memo: HashMap::default(),
             scope_memo: HashMap::default(),
+            memo_gen: 0,
             package: Rc::from("main"),
             last_match: None,
             pos: HashMap::default(),
@@ -898,7 +938,7 @@ impl Interp {
     }
 
     fn global_key(&self, name: &str) -> Rc<str> {
-        if name.contains("::") {
+        if name_has(name, "::") {
             Rc::from(name.strip_prefix("::").map(|n| format!("main::{n}")).unwrap_or_else(|| name.to_string()))
         } else if is_special_global(name) {
             Rc::from(format!("main::{name}"))
@@ -919,7 +959,7 @@ impl Interp {
         let sg = std::str::from_utf8(&sg).unwrap_or("?");
         if let Some(n) = name.strip_prefix("::") {
             joined(&[sg, "main::", n], f)
-        } else if name.contains("::") {
+        } else if name_has(name, "::") {
             joined(&[sg, name], f)
         } else if is_special_global(name) {
             joined(&[sg, "main::", name], f)
@@ -965,11 +1005,57 @@ impl Interp {
         self.globals.iter().filter(|(k, _)| k[1..].starts_with(prefix)).map(|(k, b)| (k.as_bytes()[0], k[1..].to_string(), b.clone())).collect()
     }
 
-    pub fn set_global(&mut self, sigil: u8, name: &str, b: Binding) {
-        // (a package name has no `<`: the name says if it is a file lexical)
-        if name.contains("::<my") {
+    /// The package variable `name` of `package` (`%Image::ExifTool::specialTags`),
+    /// its key built on the stack: `global` of the qualified name, without
+    /// allocating it when the variable exists.
+    pub fn package_global(&mut self, sigil: u8, package: &str, name: &str) -> Binding {
+        let sg = [sigil];
+        let sg = std::str::from_utf8(&sg).unwrap_or("?");
+        if let Some(b) = joined(&[sg, package, "::", name], |k| self.globals.get(k).cloned()) {
+            return b;
+        }
+        self.global(sigil, &format!("{package}::{name}"))
+    }
+
+    /// Empty the memos of file lexicals when one of those variables changed
+    /// since they were made.
+    fn check_memos(&mut self) {
+        if self.memo_gen != self.globals.lexicals_gen {
             self.lex_memo.clear();
             self.scope_memo.clear();
+            self.memo_gen = self.globals.lexicals_gen;
+        }
+    }
+
+    /// The memoized binding of the file lexical `sigil name` of `module`.
+    pub fn memo_lexical(&mut self, module: &str, sigil: u8, name: &str) -> Option<Binding> {
+        self.check_memos();
+        self.lex_memo.get(module).and_then(|m| m.get(name)).and_then(|v| v.iter().find(|(s, _)| *s == sigil)).map(|(_, b)| b.clone())
+    }
+
+    /// Memoize the binding of a file lexical (see `memo_lexical`).
+    pub fn remember_lexical(&mut self, module: &str, sigil: u8, name: &str, b: Binding) {
+        self.check_memos();
+        self.lex_memo.entry(module.to_string()).or_default().entry(name.to_string()).or_default().push((sigil, b));
+    }
+
+    /// The memoized scope of file lexicals named `key`.
+    pub fn memo_scope(&mut self, key: &str) -> Option<Rc<Scope>> {
+        self.check_memos();
+        self.scope_memo.get(key).cloned()
+    }
+
+    /// Memoize a scope of file lexicals (see `memo_scope`).
+    pub fn remember_scope(&mut self, key: &str, scope: Rc<Scope>) {
+        self.check_memos();
+        self.scope_memo.insert(key.to_string(), scope);
+    }
+
+    pub fn set_global(&mut self, sigil: u8, name: &str, b: Binding) {
+        // (a package name has no `<`: the name says if it is a file lexical;
+        // the memos made of those bindings no longer hold)
+        if name_has(name, LEXICAL_MARK) {
+            self.globals.lexicals_gen += 1;
         }
         let globals = &mut self.globals;
         // an existing variable is rebound in place, without a new key
@@ -984,7 +1070,13 @@ impl Interp {
     /// Rebind a package variable to `b` and return its binding before
     /// (what `local` does, and puts back): one lookup of the name.
     pub fn swap_global(&mut self, sigil: u8, name: &str, b: Binding) -> Binding {
-        if !name.contains("::<my") && !matches!(name, "-" | "+" | "main::-" | "main::+" | "::-" | "::+") {
+        // `local $_`, which the natives do all the time: the topic's own slot
+        if sigil == b'$' && matches!(name, "main::_" | "::_" | "_") {
+            if let Some(slot) = self.globals.topic.as_mut() {
+                return std::mem::replace(slot, b);
+            }
+        }
+        if !name_has(name, LEXICAL_MARK) && !matches!(name, "-" | "+" | "main::-" | "main::+" | "::-" | "::+") {
             let globals = &mut self.globals;
             if let Some(slot) = Self::with_gkey_in(&self.package, sigil, name, |k| globals.get_mut(k)) {
                 return std::mem::replace(slot, b);
@@ -1421,7 +1513,7 @@ impl Interp {
     fn with_sub_key<R>(&self, name: &str, f: impl FnOnce(&str) -> R) -> R {
         if let Some(n) = name.strip_prefix("::") {
             joined(&["main::", n], f)
-        } else if name.contains("::") {
+        } else if name_has(name, "::") {
             f(name)
         } else {
             joined(&[&self.package, "::", name], f)
@@ -1431,7 +1523,7 @@ impl Interp {
     fn sub_key(&self, name: &str) -> Rc<str> {
         if let Some(n) = name.strip_prefix("::") {
             Rc::from(format!("main::{n}"))
-        } else if name.contains("::") {
+        } else if name_has(name, "::") {
             Rc::from(name)
         } else {
             Rc::from(format!("{}::{name}", self.package))
@@ -3731,7 +3823,7 @@ impl Interp {
     fn eval_call(&mut self, e: &Expr, scope: &Rc<Scope>, want: Want) -> ER<Vec<Value>> {
         match e {
             Expr::Call { name, args, amp } => {
-                if !*amp && !name.contains("::") {
+                if !*amp && !name_has(name, "::") {
                     if let Some(r) = io::call(self, name, args, scope, want) {
                         return r;
                     }
@@ -3739,7 +3831,7 @@ impl Interp {
                         return r;
                     }
                 }
-                if *amp && args.is_empty() && !name.contains("::") && !self.with_sub_key(name, |k| self.subs.contains_key(k)) {
+                if *amp && args.is_empty() && !name_has(name, "::") &&!self.with_sub_key(name, |k| self.subs.contains_key(k)) {
                     // A bareword: its own name without strict.
                     if self.strict {
                         return die(format!("Bareword \"{name}\" not allowed while \"strict subs\" in use"));
@@ -3898,7 +3990,7 @@ impl Interp {
             }
             return die(self.no_method_message(qualified, &class));
         }
-        if name.contains("::") {
+        if name_has(name, "::") {
             return self.call_named(name, args, want);
         }
         // UNIVERSAL's isa and can come before any AUTOLOAD, as in perl's

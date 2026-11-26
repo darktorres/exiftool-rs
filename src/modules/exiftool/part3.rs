@@ -22,7 +22,7 @@ fn n(i: i64) -> Value {
 
 /// A package hash of ExifTool.pm (`%fileTypeLookup`, `%specialTags`...).
 fn pkg_hash(it: &mut Interp, name: &str) -> Value {
-    match it.global(b'%', &format!("{ET}::{name}")) {
+    match it.package_global(b'%', ET, name) {
         Binding::Hash(h) => Value::HashRef(h),
         _ => unreachable!(),
     }
@@ -30,7 +30,7 @@ fn pkg_hash(it: &mut Interp, name: &str) -> Value {
 
 /// A package array of ExifTool.pm (`@tableOrder`...).
 fn pkg_array(it: &mut Interp, name: &str) -> Value {
-    match it.global(b'@', &format!("{ET}::{name}")) {
+    match it.package_global(b'@', ET, name) {
         Binding::Array(a) => Value::ArrayRef(a),
         _ => unreachable!(),
     }
@@ -237,15 +237,15 @@ fn file_scope(it: &mut Interp) -> Rc<Scope> {
     ];
     // (made once, then each eval site gets a scope of its own below it)
     const KEY: &str = "Image::ExifTool <eval sites>";
-    if let Some(s) = it.scope_memo.get(KEY) {
-        return Scope::new(Some(s.clone()));
+    if let Some(s) = it.memo_scope(KEY) {
+        return Scope::new(Some(s));
     }
     let scope = Scope::new(None);
     for (sigil, name) in LEXICALS {
         let b = runtime::lexical(it, *sigil, ET, name);
         scope.declare(*sigil, name, b);
     }
-    it.scope_memo.insert(KEY.to_string(), scope.clone());
+    it.remember_scope(KEY, scope.clone());
     Scope::new(Some(scope))
 }
 

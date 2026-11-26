@@ -19,7 +19,7 @@ fn n(i: i64) -> Value {
 
 /// `$Image::ExifTool::name` (a `use vars` package variable).
 fn pkg_scalar(it: &mut Interp, name: &str) -> Cell {
-    match it.global(b'$', &format!("{ET}::{name}")) {
+    match it.package_global(b'$', ET, name) {
         Binding::Scalar(c) => c,
         _ => unreachable!(),
     }

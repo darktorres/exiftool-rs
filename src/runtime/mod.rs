@@ -49,11 +49,11 @@ fn inc_key(module: &str) -> String {
 /// A file lexical of a module (`my %moduleName` in ExifTool.pm), kept by
 /// the loader in the unreachable package `MODULE::<my>`.
 pub fn lexical(it: &mut Interp, sigil: u8, module: &str, name: &str) -> Binding {
-    if let Some(b) = it.lex_memo.get(module).and_then(|m| m.get(name)).and_then(|v| v.iter().find(|(s, _)| *s == sigil)) {
-        return b.1.clone();
+    if let Some(b) = it.memo_lexical(module, sigil, name) {
+        return b;
     }
     let b = it.global(sigil, &format!("{module}::<my>::{name}"));
-    it.lex_memo.entry(module.to_string()).or_default().entry(name.to_string()).or_default().push((sigil, b.clone()));
+    it.remember_lexical(module, sigil, name, b.clone());
     b
 }
 
@@ -81,21 +81,28 @@ pub fn lex_scalar(it: &mut Interp, module: &str, name: &str) -> crate::interp::e
 /// A scope holding a module's file lexicals (`my` variables at file level),
 /// for eval sites: table strings see them as perl's eval does.
 pub fn file_scope(it: &mut Interp, module: &str) -> std::rc::Rc<crate::interp::Scope> {
-    // (made once, then each eval gets a scope of its own below it, so that
-    // its `my` variables stay its own)
-    let file = match it.scope_memo.get(module) {
-        Some(s) => s.clone(),
-        None => {
-            let scope = crate::interp::Scope::new(None);
-            let prefix = format!("{module}::<my>::");
-            for (sigil, name, b) in it.globals_with_prefix(&prefix) {
-                scope.declare(sigil, &name[prefix.len()..], b);
-            }
-            it.scope_memo.insert(module.to_string(), scope.clone());
-            scope
-        }
-    };
+    // (each eval gets a scope of its own below the file's, so that its `my`
+    // variables stay its own)
+    let file = lexical_scope(it, &format!("{module}::<my>::"));
     crate::interp::Scope::new(Some(file))
+}
+
+/// The scope of the file lexicals kept under `prefix` (`Image::ExifTool::<my>::`,
+/// `Image::ExifTool::<my:Writer.pl>::` for a file loaded into a package
+/// that is not its own): every package variable of that prefix, by its name
+/// after it. Made once and shared until one of those variables is created,
+/// rebound or removed (`Interp::memo_scope`); the caller puts a scope of its
+/// own below it.
+pub fn lexical_scope(it: &mut Interp, prefix: &str) -> std::rc::Rc<crate::interp::Scope> {
+    if let Some(s) = it.memo_scope(prefix) {
+        return s;
+    }
+    let scope = crate::interp::Scope::new(None);
+    for (sigil, name, b) in it.globals_with_prefix(prefix) {
+        scope.declare(sigil, &name[prefix.len()..], b);
+    }
+    it.remember_scope(prefix, scope.clone());
+    scope
 }
 
 /// A new interpreter with the runtime installed.

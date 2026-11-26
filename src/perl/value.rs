@@ -138,8 +138,34 @@ impl Value {
                     s.clone()
                 }
             }
-            _ => Rc::from(self.to_string().into_bytes()),
+            // (the others without the formatting machinery: a number's text and
+            // a reference's are made all the time, for hash keys and matches)
+            Value::Undef => text::empty(),
+            Value::Int(i) => text::int(*i),
+            Value::UInt(u) => text::uint(*u),
+            // an integral float below 1e15 prints its integer under %.15g
+            // (and -0 prints 0, as format_nv)
+            Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => text::int(*n as i64),
+            Value::Num(n) => Rc::from(format_nv(*n).into_bytes()),
+            _ => match self.ref_parts() {
+                Some((class, kind, addr)) => text::reference(class.as_deref(), kind, addr),
+                None => Rc::from(self.to_string().into_bytes()),
+            },
         }
+    }
+
+    /// A reference's text, in parts: its class when blessed, its kind and
+    /// its address (`Class=HASH(0x...)`). None for a value that is not one.
+    fn ref_parts(&self) -> Option<(Option<Rc<str>>, &'static str, usize)> {
+        Some(match self {
+            Value::ScalarRef(r) => (None, if r.borrow().is_ref() { "REF" } else { "SCALAR" }, Rc::as_ptr(r) as *const u8 as usize),
+            Value::ArrayRef(r) => (None, "ARRAY", Rc::as_ptr(r) as *const u8 as usize),
+            Value::HashRef(r) => (r.borrow().blessed.clone(), "HASH", Rc::as_ptr(r) as *const u8 as usize),
+            Value::Code(r) => (None, "CODE", Rc::as_ptr(r) as *const u8 as usize),
+            Value::Handle(r) => (None, "GLOB", Rc::as_ptr(r) as *const u8 as usize),
+            Value::LvRef(r) => (None, "SCALAR", Rc::as_ptr(r) as *const u8 as usize),
+            _ => return None,
+        })
     }
 
     /// The string form as text, invalid UTF-8 replaced (for messages only).
@@ -376,19 +402,91 @@ impl fmt::Display for Value {
             Value::UInt(u) => write!(f, "{u}"),
             Value::Num(n) => f.write_str(&format_nv(*n)),
             Value::Str(s) | Value::UStr(s) => f.write_str(&String::from_utf8_lossy(s)),
-            Value::ScalarRef(r) => {
-                let kind = if r.borrow().is_ref() { "REF" } else { "SCALAR" };
-                write!(f, "{kind}({:p})", Rc::as_ptr(r))
+            // (the same text as to_bytes makes: ref_parts for both)
+            _ => {
+                let Some((class, kind, addr)) = self.ref_parts() else { return Ok(()) };
+                if let Some(class) = class {
+                    write!(f, "{class}=")?;
+                }
+                write!(f, "{kind}({addr:#x})")
             }
-            Value::ArrayRef(r) => write!(f, "ARRAY({:p})", Rc::as_ptr(r)),
-            Value::HashRef(r) => match &r.borrow().blessed {
-                Some(class) => write!(f, "{class}=HASH({:p})", Rc::as_ptr(r)),
-                None => write!(f, "HASH({:p})", Rc::as_ptr(r)),
-            },
-            Value::Code(r) => write!(f, "CODE({:p})", Rc::as_ptr(r)),
-            Value::Handle(r) => write!(f, "GLOB({:p})", Rc::as_ptr(r)),
-            Value::LvRef(r) => write!(f, "SCALAR({:p})", Rc::as_ptr(r)),
         }
+    }
+}
+
+/// The string forms `to_bytes` makes without `fmt`: decimal integers,
+/// references, the empty string. Each is a new string, as before: none is
+/// shared, since a string's identity tells pos() whether a variable still
+/// holds the value it was set on (`PosTag`).
+mod text {
+    use std::rc::Rc;
+
+    pub fn empty() -> Rc<[u8]> {
+        Rc::from(&b""[..])
+    }
+
+    /// The decimal digits of `u`, at the end of `buf`: where they start.
+    fn digits(mut u: u64, buf: &mut [u8; 20]) -> usize {
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (u % 10) as u8;
+            u /= 10;
+            if u == 0 {
+                return i;
+            }
+        }
+    }
+
+    pub fn uint(u: u64) -> Rc<[u8]> {
+        let mut buf = [0u8; 20];
+        let i = digits(u, &mut buf);
+        Rc::from(&buf[i..])
+    }
+
+    pub fn int(i: i64) -> Rc<[u8]> {
+        if i >= 0 {
+            return uint(i as u64);
+        }
+        let mut buf = [0u8; 21];
+        let mut d = [0u8; 20];
+        let at = digits(i.unsigned_abs(), &mut d);
+        let n = d.len() - at;
+        buf[0] = b'-';
+        buf[1..=n].copy_from_slice(&d[at..]);
+        Rc::from(&buf[..=n])
+    }
+
+    /// `Class=KIND(0x...)`, as perl prints a reference (lowercase hex).
+    pub fn reference(class: Option<&str>, kind: &str, addr: usize) -> Rc<[u8]> {
+        let mut hex = [0u8; 16];
+        let mut i = hex.len();
+        let mut a = addr;
+        loop {
+            i -= 1;
+            hex[i] = b"0123456789abcdef"[a & 15];
+            a >>= 4;
+            if a == 0 {
+                break;
+            }
+        }
+        let parts: [&[u8]; 6] = match class {
+            Some(c) => [c.as_bytes(), b"=", kind.as_bytes(), b"(0x", &hex[i..], b")"],
+            None => [b"", b"", kind.as_bytes(), b"(0x", &hex[i..], b")"],
+        };
+        // (made on the stack, then one allocation: the Rc)
+        const N: usize = 128;
+        let n: usize = parts.iter().map(|p| p.len()).sum();
+        if n > N {
+            return Rc::from(parts.concat());
+        }
+        let mut buf = [0u8; N];
+        let mut at = 0;
+        for p in parts {
+            buf[at..at + p.len()].copy_from_slice(p);
+            at += p.len();
+        }
+        Rc::from(&buf[..n])
     }
 }
 
@@ -441,11 +539,19 @@ pub mod indexmap_lite {
     type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
     use std::rc::Rc;
 
+    /// The entries in insertion order. A removal leaves a hole (`None`) in
+    /// `slots` instead of shifting the entries after it, which made each
+    /// removal cost the length of the hash (and emptying one, the square of
+    /// it); the holes are squeezed out once they are half the slots, so a
+    /// removal costs O(1) amortized, the order of the others is kept, and
+    /// the slots stay within twice the entries.
     #[derive(Default, Clone, Debug)]
     pub struct IndexMap {
-        keys: Vec<Rc<[u8]>>,
+        slots: Vec<Option<(Rc<[u8]>, Value)>>,
+        /// The slot of each key.
         index: HashMap<Rc<[u8]>, usize>,
-        values: Vec<Value>,
+        /// The holes in `slots`.
+        holes: usize,
         /// The package this hash is blessed into (`bless`).
         pub blessed: Option<Rc<str>>,
         /// The keys that are character strings with a character above
@@ -459,7 +565,7 @@ pub mod indexmap_lite {
         pub fn with_capacity(n: usize) -> Self {
             let mut index = HashMap::default();
             index.reserve(n);
-            IndexMap { keys: Vec::with_capacity(n), index, values: Vec::with_capacity(n), blessed: None, utf8_keys: None }
+            IndexMap { slots: Vec::with_capacity(n), index, holes: 0, blessed: None, utf8_keys: None }
         }
 
         /// Note that key `k` (the UTF-8 form) is a character string's.
@@ -477,42 +583,43 @@ pub mod indexmap_lite {
         }
 
         pub fn get(&self, k: &[u8]) -> Option<&Value> {
-            self.index.get(k).map(|&i| &self.values[i])
+            self.index.get(k).and_then(|&i| self.slots[i].as_ref()).map(|(_, v)| v)
         }
 
         pub fn insert(&mut self, k: &[u8], v: Value) {
             if let Some(&i) = self.index.get(k) {
-                self.values[i] = v;
+                if let Some((_, slot)) = &mut self.slots[i] {
+                    *slot = v;
+                }
             } else {
                 let key: Rc<[u8]> = Rc::from(k);
-                self.index.insert(key.clone(), self.values.len());
-                self.keys.push(key);
-                self.values.push(v);
+                self.index.insert(key.clone(), self.slots.len());
+                self.slots.push(Some((key, v)));
             }
         }
 
         pub fn get_mut(&mut self, k: &[u8]) -> Option<&mut Value> {
             match self.index.get(k) {
-                Some(&i) => Some(&mut self.values[i]),
+                Some(&i) => self.slots[i].as_mut().map(|(_, v)| v),
                 None => None,
             }
         }
 
         pub fn values(&self) -> impl Iterator<Item = &Value> {
-            self.values.iter()
+            self.slots.iter().flatten().map(|(_, v)| v)
         }
 
         /// The values, the hash left empty.
         pub fn take_values(&mut self) -> Vec<Value> {
-            let values = std::mem::take(&mut self.values);
+            let values = std::mem::take(&mut self.slots).into_iter().flatten().map(|(_, v)| v).collect();
             self.clear();
             values
         }
 
         pub fn clear(&mut self) {
-            self.keys.clear();
+            self.slots.clear();
             self.index.clear();
-            self.values.clear();
+            self.holes = 0;
             self.utf8_keys = None;
         }
 
@@ -522,28 +629,45 @@ pub mod indexmap_lite {
 
         pub fn remove(&mut self, k: &[u8]) -> Option<Value> {
             let i = self.index.remove(k)?;
-            self.keys.remove(i);
-            let v = self.values.remove(i);
-            for (j, key) in self.keys.iter().enumerate().skip(i) {
-                self.index.insert(key.clone(), j);
+            let (_, v) = self.slots[i].take()?;
+            self.holes += 1;
+            // (holes at the end go at once: a hash used as a stack, or emptied
+            // from its last key, never compacts)
+            while let Some(None) = self.slots.last() {
+                self.slots.pop();
+                self.holes -= 1;
+            }
+            if self.holes > 8 && self.holes * 2 > self.slots.len() {
+                self.compact();
             }
             Some(v)
         }
 
+        /// Squeeze the holes out of `slots`, the order kept.
+        fn compact(&mut self) {
+            self.slots.retain(Option::is_some);
+            self.holes = 0;
+            for (j, (key, _)) in self.slots.iter().flatten().enumerate() {
+                if let Some(i) = self.index.get_mut(key) {
+                    *i = j;
+                }
+            }
+        }
+
         pub fn keys(&self) -> impl Iterator<Item = &Rc<[u8]>> {
-            self.keys.iter()
+            self.slots.iter().flatten().map(|(k, _)| k)
         }
 
         pub fn iter(&self) -> impl Iterator<Item = (&Rc<[u8]>, &Value)> {
-            self.keys.iter().zip(self.values.iter())
+            self.slots.iter().flatten().map(|(k, v)| (k, v))
         }
 
         pub fn len(&self) -> usize {
-            self.keys.len()
+            self.slots.len() - self.holes
         }
 
         pub fn is_empty(&self) -> bool {
-            self.keys.is_empty()
+            self.len() == 0
         }
     }
 }
