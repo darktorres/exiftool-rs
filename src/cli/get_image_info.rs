@@ -154,7 +154,7 @@ fn helper(it: &mut Interp, i: usize) -> ER<Value> {
             sub { require Image::ExifTool::HTML }, sub { $evalWarning = $_[0] }, sub { $_[0] =~ /(\\d+)/ ? $1 : undef })";
         let scope = crate::runtime::file_scope(it, "main");
         let saved = it.get_scalar("main::@");
-        let r = it.eval_string(code, "main", &scope, Want::List);
+        let r = it.eval_snippet(code, "main", &scope, Want::List);
         it.set_scalar("main::@", saved);
         match r {
             Ok(v) => assign(&store, v),

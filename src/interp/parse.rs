@@ -1808,7 +1808,8 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::EvalStr(Box::new(arg)));
             }
             "__PACKAGE__" => return Ok(Expr::Const(Value::str(&self.package))),
-            "__FILE__" => return Ok(Expr::Const(Value::str("(eval)"))),
+            // the file of the code as it runs: `(eval N)` in a string eval
+            "__FILE__" => return Ok(Expr::Call { name: Rc::from("__FILE__"), args: vec![], amp: false }),
             "__LINE__" => {
                 let line = 1 + self.s[..start].iter().filter(|&&b| b == b'\n').count();
                 return Ok(Expr::Const(Value::Int(line as i64)));

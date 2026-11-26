@@ -189,7 +189,7 @@ fn perl_snippet(it: &mut Interp, code: &str, vars: &[(&str, Value)], want: Want)
     let scope = crate::interp::Scope::new(None);
     let cells: Vec<_> = vars.iter().map(|(name, v)| scope.scalar(name, v.clone())).collect();
     let saved_err = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "Image::ExifTool", &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), "Image::ExifTool", &scope, want);
     it.set_scalar("main::@", saved_err);
     let out: Vec<Value> = cells.iter().map(|c| c.borrow().clone()).collect();
     match r {

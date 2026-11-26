@@ -245,7 +245,7 @@ fn perl_snippet(it: &mut Interp, code: &str, vars: &[(&str, Value)], want: Want)
     let cells: Vec<_> = vars.iter().map(|(name, v)| scope.scalar(name, v.clone())).collect();
     let saved_err = it.get_scalar("main::@");
     let had_exit = it.exit_code.is_some();
-    let r = it.eval_string(code.as_bytes(), ET, &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), ET, &scope, want);
     it.set_scalar("main::@", saved_err);
     let out: Vec<Value> = cells.iter().map(|c| c.borrow().clone()).collect();
     match r {

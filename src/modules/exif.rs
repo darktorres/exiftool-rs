@@ -45,7 +45,7 @@ fn call_aliased(it: &mut Interp, name: &str, args: &mut [Value], want: Want) -> 
     let list: Vec<String> = (0..args.len()).map(|i| format!("$a{i}")).collect();
     let code = format!("{name}({})", list.join(","));
     let saved_err = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "Image::ExifTool::Exif", &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), "Image::ExifTool::Exif", &scope, want);
     it.set_scalar("main::@", saved_err);
     for (i, c) in cells.iter().enumerate() {
         args[i] = c.borrow().clone();
@@ -1478,7 +1478,7 @@ fn method_aliased(it: &mut Interp, obj: &Value, name: &str, args: &mut [Value]) 
     let list: Vec<String> = (0..args.len()).map(|i| format!("$a{i}")).collect();
     let code = format!("$o->{name}({})", list.join(","));
     let saved_err = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "Image::ExifTool::Exif", &scope, Want::Scalar);
+    let r = it.eval_snippet(code.as_bytes(), "Image::ExifTool::Exif", &scope, Want::Scalar);
     it.set_scalar("main::@", saved_err);
     drop(o);
     for (i, c) in cells.iter().enumerate() {
@@ -2629,7 +2629,7 @@ pub fn process_exif(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> 
                     scope.scalar("indent", et.get("INDENT"));
                     scope.scalar("subdirStart", subdir_start.clone());
                     let code = br#"printf $out "%s    (SubDirectory start = 0x%x)\n", $indent, $subdirStart;"#;
-                    if let Err(e) = it.eval_string(code, "Image::ExifTool::Exif", &scope, Want::Void) {
+                    if let Err(e) = it.eval_snippet(code, "Image::ExifTool::Exif", &scope, Want::Void) {
                         return Err(Flow::Die(e));
                     }
                 }

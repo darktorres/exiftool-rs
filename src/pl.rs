@@ -675,6 +675,18 @@ pub fn eval_site(it: &mut Interp, code: &Value, package: &str, vars: &[(&str, Va
 /// `eval_site` with an outer scope, usually `runtime::file_scope(it,
 /// MODULE)` so the code also sees the file's `my` variables.
 pub fn eval_site_in(it: &mut Interp, code: &Value, package: &str, outer: Option<Rc<crate::interp::Scope>>, vars: &[(&str, Value)], want: Want) -> (Value, Vec<Value>) {
+    site(it, code, package, outer, vars, want, true)
+}
+
+/// `eval_site` for a helper snippet: code a native runs for a builtin it
+/// cannot call directly (`chr`, `pos`, `gmtime`...) where the Perl it ports
+/// runs no string eval (`Interp::eval_snippet`: no `(eval N)` number taken).
+/// Errors are as `eval_site`'s.
+pub fn snippet_site(it: &mut Interp, code: &Value, package: &str, vars: &[(&str, Value)], want: Want) -> (Value, Vec<Value>) {
+    site(it, code, package, None, vars, want, false)
+}
+
+fn site(it: &mut Interp, code: &Value, package: &str, outer: Option<Rc<crate::interp::Scope>>, vars: &[(&str, Value)], want: Want, counted: bool) -> (Value, Vec<Value>) {
     let scope = crate::interp::Scope::new(outer);
     enum Slot {
         S(crate::interp::eval::Cell),
@@ -697,7 +709,7 @@ pub fn eval_site_in(it: &mut Interp, code: &Value, package: &str, outer: Option<
             }
         })
         .collect();
-    let r = it.eval_string(&code.to_bytes(), package, &scope, want);
+    let r = if counted { it.eval_string(&code.to_bytes(), package, &scope, want) } else { it.eval_snippet(&code.to_bytes(), package, &scope, want) };
     let v = match r {
         Ok(v) => v.last().cloned().unwrap_or_default(),
         Err(_) => Value::Undef,
@@ -725,7 +737,7 @@ pub fn print_to(it: &mut Interp, fh: Option<&Value>, items: &[Value]) -> ER<bool
         None => b"print @args",
     };
     let saved = it.get_scalar("main::@");
-    let r = it.eval_string(code, "main", &scope, Want::Scalar);
+    let r = it.eval_snippet(code, "main", &scope, Want::Scalar);
     it.set_scalar("main::@", saved);
     match r {
         Ok(v) => Ok(v.last().is_some_and(|v| v.truthy())),

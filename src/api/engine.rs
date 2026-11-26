@@ -700,7 +700,7 @@ fn new_engine(mwg: bool) -> Interp {
     let mut it = crate::runtime::new_interp();
     it.strict = false;
     let scope = Scope::new(None);
-    if let Err(e) = it.eval_string(API_PL.as_bytes(), "main", &scope, Want::Void) {
+    if let Err(e) = it.eval_snippet(API_PL.as_bytes(), "main", &scope, Want::Void) {
         panic!("exiftool-rs: loading the API: {}", e.to_text());
     }
     if mwg {
@@ -712,7 +712,7 @@ fn new_engine(mwg: bool) -> Interp {
 fn load_mwg(it: &mut Interp) {
     let scope = Scope::new(None);
     let code = b"require Image::ExifTool::MWG; Image::ExifTool::MWG::Load(); 1;";
-    if let Err(e) = it.eval_string(code, "main", &scope, Want::Void) {
+    if let Err(e) = it.eval_snippet(code, "main", &scope, Want::Void) {
         panic!("exiftool-rs: loading MWG: {}", e.to_text());
     }
 }

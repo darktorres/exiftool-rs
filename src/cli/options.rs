@@ -135,7 +135,7 @@ fn perl_code(it: &mut Interp, code: &str, vars: &[(&str, Value)], want: Want) ->
         scope.scalar(name, v.clone());
     }
     let saved = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "main", &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), "main", &scope, want);
     it.set_scalar("main::@", saved);
     r.map_err(Flow::Die)
 }

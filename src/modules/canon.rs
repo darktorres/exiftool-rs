@@ -626,7 +626,7 @@ fn raf_read(it: &mut Interp, raf: &Value, len: Value) -> ER<(Value, Value)> {
     scope.scalar("raf", raf.clone());
     let buff = scope.scalar("buff", Value::Undef);
     scope.scalar("len", len);
-    match it.eval_string(b"$raf->Read($buff, $len)", "Image::ExifTool::Canon", &scope, Want::Scalar) {
+    match it.eval_snippet(b"$raf->Read($buff, $len)", "Image::ExifTool::Canon", &scope, Want::Scalar) {
         Ok(v) => {
             let b = buff.borrow().clone();
             Ok((v.last().cloned().unwrap_or_default(), b))

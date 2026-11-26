@@ -345,7 +345,7 @@ fn perl(it: &mut Interp, code: &str, vars: &[(&str, Value)], want: Want) -> ER<V
         scope.scalar(name, v.clone());
     }
     let saved_err = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "main", &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), "main", &scope, want);
     it.set_scalar("main::@", saved_err);
     match r {
         Ok(v) => Ok(v),

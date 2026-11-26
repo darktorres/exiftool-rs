@@ -73,7 +73,7 @@ fn perl_run(it: &mut Interp, code: &str, cmd: Value, args: Vec<Value>, want: Wan
     scope.scalar("cmd", cmd);
     scope.array("args", args);
     let saved = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "Image::ExifTool::MacOS", &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), "Image::ExifTool::MacOS", &scope, want);
     it.set_scalar("main::@", saved);
     r.map_err(Flow::Die)
 }

@@ -159,7 +159,7 @@ fn print_body(it: &mut Interp, a: Vec<Value>) -> ER<Vec<Value>> {
     }
     if !outfile.is_ref() {
         let scope = Scope::new(None);
-        outfile = it.eval_string(b"\\*STDOUT", "main", &scope, Want::Scalar).map_err(crate::interp::Flow::Die)?.pop().unwrap_or_default();
+        outfile = it.eval_snippet(b"\\*STDOUT", "main", &scope, Want::Scalar).map_err(crate::interp::Flow::Die)?.pop().unwrap_or_default();
     }
     if title.truthy() {
         title = pl::call(it, "Image::ExifTool::HTML::EscapeHTML", vec![title.clone()])?;

@@ -66,7 +66,7 @@ fn set_idx(a: &Value, i: &Value, v: Value) -> ER<()> {
 /// port draws the same numbers as the interpreted module.
 fn perl_expr(it: &mut Interp, code: &str) -> ER<Value> {
     let scope = Scope::new(None);
-    match it.eval_string(code.as_bytes(), MODULE, &scope, Want::Scalar) {
+    match it.eval_snippet(code.as_bytes(), MODULE, &scope, Want::Scalar) {
         Ok(v) => Ok(v.last().cloned().unwrap_or_default()),
         Err(e) => Err(crate::interp::Flow::Die(e)),
     }

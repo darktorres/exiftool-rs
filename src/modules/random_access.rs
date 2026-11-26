@@ -98,7 +98,7 @@ pub(crate) fn perl_eval(it: &mut Interp, code: &str, package: &str, vars: &[(&st
         scope.declare(b'$', name, Binding::Scalar((*c).clone()));
     }
     let saved_err = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), package, &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), package, &scope, want);
     it.set_scalar("main::@", saved_err);
     r.map_err(Flow::Die)
 }

@@ -84,6 +84,12 @@ R|-c '%d deg %d min %.2f sec' -GPSPosition t/images/GPS.jpg
 R|-p '$FileName: $Model, ISO $ISO' t/images/Canon.jpg t/images/Nikon.jpg
 R|-p '${Model;tr/a-z/A-Z/} ${ExposureTime#}' t/images/Canon.jpg
 R|-p '-- ${FileName;s/\..*//} --' -q t/images/
+# (eval N) of the string evals: perl's numbering (the port's helper
+# snippets take no number), and __FILE__ inside one. (Files whose count
+# depends on neither Perl's hash order, which decides when the Composite
+# tags' values are cached, nor the evals of Perl's own core modules.)
+R|-p '${FileName;eval{die "x"};$_=$@}' t/images/ExifTool.tif t/images/Photoshop.psd t/images/Matroska.mkv t/images/ASF.wmv t/images/QuickTime.heic t/images/GeoTiff.tif
+R|-p '${FileName;$_=__FILE__}' t/images/PDF2.pdf t/images/RIFF.wav t/images/IPTC.jpg
 R|-p fmt_files/gpx.fmt t/images/GPS.jpg
 R|-p fmt_files/kml.fmt t/images/GPS.jpg
 R|-p fmt_files/gpx_wpt.fmt t/images/GPS.jpg

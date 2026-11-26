@@ -15,7 +15,7 @@ const KNOTS_TO_KPH: f64 = 1.852; // knots --> km/h
 
 /// `pos($$dataPt)` as the interpreter keeps it.
 pub(crate) fn get_pos(it: &mut Interp, data_pt: &Value) -> Option<usize> {
-    let (v, _) = pl::eval_site(it, &s("pos($$d)"), "main", &[("d", data_pt.clone())], Want::Scalar);
+    let (v, _) = pl::snippet_site(it, &s("pos($$d)"), "main", &[("d", data_pt.clone())], Want::Scalar);
     if v.is_undef() {
         None
     } else {
@@ -30,7 +30,7 @@ pub(crate) fn set_pos(it: &mut Interp, data_pt: &Value, pos: Option<usize>) {
         None => Value::Undef,
     };
     let saved = it.get_scalar("main::@");
-    pl::eval_site(it, &s("pos($$d) = $p"), "main", &[("d", data_pt.clone()), ("p", p)], Want::Scalar);
+    pl::snippet_site(it, &s("pos($$d) = $p"), "main", &[("d", data_pt.clone()), ("p", p)], Want::Scalar);
     it.set_scalar("main::@", saved);
 }
 

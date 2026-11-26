@@ -393,7 +393,7 @@ pub(crate) fn method_aliased(it: &mut Interp, obj: &Value, name: &str, args: &mu
     }
     code.push(')');
     let saved_err = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), XMP, &scope, Want::Scalar);
+    let r = it.eval_snippet(code.as_bytes(), XMP, &scope, Want::Scalar);
     it.set_scalar("main::@", saved_err);
     for (a, c) in args.iter_mut().zip(cells.iter()) {
         *a = c.borrow().clone();

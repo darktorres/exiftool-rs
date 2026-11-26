@@ -42,7 +42,7 @@ fn print(it: &mut Interp, s: Value) -> ER<()> {
     let scope = crate::interp::Scope::new(None);
     scope.scalar("s", s);
     let saved_err = it.get_scalar("main::@");
-    let r = it.eval_string(b"print $s", "Image::ExifTool::XMP", &scope, Want::Void);
+    let r = it.eval_snippet(b"print $s", "Image::ExifTool::XMP", &scope, Want::Void);
     it.set_scalar("main::@", saved_err);
     match r {
         Ok(_) => Ok(()),

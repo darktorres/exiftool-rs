@@ -86,7 +86,7 @@ fn handle_op(it: &mut Interp, code: &str, vars: &[(&str, Value)]) -> ER<(Value, 
     let scope = crate::interp::Scope::new(None);
     let cells: Vec<_> = vars.iter().map(|(k, v)| scope.scalar(k, v.clone())).collect();
     let saved = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "main", &scope, Want::Scalar);
+    let r = it.eval_snippet(code.as_bytes(), "main", &scope, Want::Scalar);
     it.set_scalar("main::@", saved);
     match r {
         Ok(v) => Ok((v.last().cloned().unwrap_or_default(), cells.iter().map(|c| c.borrow().clone()).collect())),

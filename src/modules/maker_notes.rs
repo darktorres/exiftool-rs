@@ -79,7 +79,7 @@ fn print_to(it: &mut Interp, out: Option<Value>, s: Value) -> ER<()> {
         }
         None => b"print $s",
     };
-    match it.eval_string(code, PKG, &scope, Want::Void) {
+    match it.eval_snippet(code, PKG, &scope, Want::Void) {
         Ok(_) => Ok(()),
         Err(e) => Err(crate::interp::Flow::Die(e)),
     }

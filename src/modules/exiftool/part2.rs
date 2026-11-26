@@ -2876,7 +2876,7 @@ fn perl_op(it: &mut Interp, code: &str, vars: &[(&str, Value)], arr: Option<Vec<
     let cells: Vec<Cell> = vars.iter().map(|(name, v)| scope.scalar(name, v.clone())).collect();
     let a = arr.map(|v| scope.array("a", v));
     let saved = it.get_scalar("main::@");
-    match it.eval_string(code.as_bytes(), ET, &scope, want) {
+    match it.eval_snippet(code.as_bytes(), ET, &scope, want) {
         Ok(r) => {
             it.set_scalar("main::@", saved);
             let vals = cells.iter().map(|c| c.borrow().clone()).collect();

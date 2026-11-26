@@ -172,7 +172,7 @@ fn code_ref(it: &mut Interp, full: &str) -> Value {
 fn snippet(it: &mut Interp, code: &str, scope: &Rc<Scope>, want: Want) -> ER<Vec<Value>> {
     let saved_at = it.get_scalar("main::@");
     let had_exit = it.exit_code.is_some();
-    let r = it.eval_string(code.as_bytes(), ET, scope, want);
+    let r = it.eval_snippet(code.as_bytes(), ET, scope, want);
     it.set_scalar("main::@", saved_at);
     match r {
         Ok(v) => Ok(v),

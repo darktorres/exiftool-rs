@@ -190,7 +190,7 @@ fn anon_sub(it: &mut Interp, name: &str, src: &[u8]) -> Value {
                     let scope = crate::runtime::file_scope(i, &package);
                     let saved = i.strict;
                     i.strict = false;
-                    let r = i.eval_string(&src, &package, &scope, Want::Scalar);
+                    let r = i.eval_snippet(&src, &package, &scope, Want::Scalar);
                     i.strict = saved;
                     match r {
                         Ok(mut v) => match v.pop() {

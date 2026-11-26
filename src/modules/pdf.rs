@@ -1503,7 +1503,7 @@ pub fn decrypt_init(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> 
                 // local $SIG{'__WARN__'} = sub { };
                 // (building the empty sub must not touch $@, read below)
                 let saved_err = it.get_scalar("main::@");
-                let noop = match it.eval_string(b"sub { }", MODULE, &crate::interp::Scope::new(None), Want::Scalar) {
+                let noop = match it.eval_snippet(b"sub { }", MODULE, &crate::interp::Scope::new(None), Want::Scalar) {
                     Ok(v) => one(v),
                     Err(e) => return Err(crate::interp::Flow::Die(e)),
                 };

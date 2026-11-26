@@ -501,7 +501,7 @@ fn set_gps_dt(it: &mut Interp, et: &Value, tag_tbl: &Value, mut sample_time: Val
                 // adjust to UTC, assuming time is local
                 let code = s("my @tm = localtime $t; my @gm = gmtime $t; Image::ExifTool::GetTimeZone(\\@tm, \\@gm) * 60");
                 let saved = it.get_scalar("main::@");
-                let (v, _) = pl::eval_site(it, &code, PKG, &[("t", value.get("CreateDate"))], Want::Scalar);
+                let (v, _) = pl::snippet_site(it, &code, PKG, &[("t", value.get("CreateDate"))], Want::Scalar);
                 let err = it.get_scalar("main::@");
                 if err.truthy() {
                     return Err(crate::interp::Flow::Die(err));
@@ -1386,7 +1386,7 @@ fn gps_type(it: &mut Interp, et: &Value, debug: &Value, t: Value) -> ER<()> {
 /// The 6 values of `gmtime($t)` in list context, as perl gives them.
 fn gmtime_list(it: &mut Interp, t: &Value) -> ER<Vec<Value>> {
     let saved = it.get_scalar("main::@");
-    let (v, _) = pl::eval_site(it, &s("join ',', gmtime($t)"), "main", &[("t", t.clone())], Want::Scalar);
+    let (v, _) = pl::snippet_site(it, &s("join ',', gmtime($t)"), "main", &[("t", t.clone())], Want::Scalar);
     it.set_scalar("main::@", saved);
     Ok(pl::split(&re(",", ""), &v, 0))
 }

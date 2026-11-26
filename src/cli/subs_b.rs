@@ -43,7 +43,7 @@ fn builtin(it: &mut Interp, code: &str, vars: &[(&str, Value)], lex: &[&str], wa
     }
     let cells: Vec<Cell> = vars.iter().map(|(name, v)| scope.scalar(name, v.clone())).collect();
     let saved = it.get_scalar("main::@");
-    let r = it.eval_string(code.as_bytes(), "main", &scope, want);
+    let r = it.eval_snippet(code.as_bytes(), "main", &scope, want);
     it.set_scalar("main::@", saved);
     match r {
         Ok(v) => Ok((v, cells.iter().map(|c| c.borrow().clone()).collect())),

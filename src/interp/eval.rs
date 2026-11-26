@@ -713,6 +713,10 @@ pub struct Interp {
     /// Compiled string evals, by package then code: the same text parses
     /// differently in another package (prototypes, __PACKAGE__, names).
     cache: HashMap<Rc<str>, HashMap<Vec<u8>, Rc<Block>>>,
+    /// Compiled helper snippets (`eval_snippet`), by package then code,
+    /// without their top-level line markers: they run at their caller's
+    /// location.
+    snippet_cache: HashMap<Rc<str>, HashMap<Vec<u8>, Rc<Block>>>,
     /// The bindings of the modules' file lexicals (runtime::lexical) and
     /// the scopes made of them (runtime::lexical_scope), kept between
     /// calls; emptied when one of those variables was created, rebound or
@@ -954,6 +958,7 @@ impl Interp {
             sub_aliases: HashMap::default(),
             isa: HashMap::default(),
             cache: HashMap::default(),
+            snippet_cache: HashMap::default(),
             lex_memo: HashMap::default(),
             scope_memo: HashMap::default(),
             memo_gen: 0,
@@ -1317,13 +1322,31 @@ impl Interp {
     /// scope, as perl's `eval STRING` at an ExifTool eval site. Errors come
     /// back as `$@` would hold them, and `$@` is set.
     pub fn eval_string(&mut self, code: &[u8], package: &str, scope: &Rc<Scope>, want: Want) -> Result<Vec<Value>, Value> {
+        self.eval_code(code, package, scope, want, true)
+    }
+
+    /// Run a helper snippet: Perl code a native runs for a builtin it cannot
+    /// call directly (`print $fh`, `pos()`, a method whose arguments are
+    /// written back...), where the Perl it ports runs that code inline, with
+    /// no string eval. It runs as `eval_string` does (package, captures,
+    /// locals, `$@`), but takes no number in perl's numbering of string
+    /// evals, so the `(eval N)` of the evals that follow are perl's, and it
+    /// runs at its caller's location, so its die and warn messages name the
+    /// native's file and line.
+    pub fn eval_snippet(&mut self, code: &[u8], package: &str, scope: &Rc<Scope>, want: Want) -> Result<Vec<Value>, Value> {
+        self.eval_code(code, package, scope, want, false)
+    }
+
+    /// `eval_string` (`counted`, a string eval of the Perl) or
+    /// `eval_snippet`.
+    fn eval_code(&mut self, code: &[u8], package: &str, scope: &Rc<Scope>, want: Want, counted: bool) -> Result<Vec<Value>, Value> {
         let pkg = if &*self.package == package { self.package.clone() } else { Rc::from(package) };
         let saved_pkg = std::mem::replace(&mut self.package, pkg);
         // The capture variables of the code's own matches end with it (it
         // sees those of its caller).
         let saved_match = self.last_match.clone();
         let saved_strict = self.strict;
-        let r = self.eval_string_inner(code, scope, want);
+        let r = if counted { self.eval_string_inner(code, scope, want) } else { self.eval_snippet_inner(code, scope, want) };
         self.strict = saved_strict;
         self.last_match = saved_match;
         self.package = saved_pkg;
@@ -1358,6 +1381,15 @@ impl Interp {
         // perl numbers its string evals; a file is not one
         if name.is_none() {
             self.eval_count += 1;
+            // PORT_EVAL_TRACE: each numbered string eval on stderr, to
+            // compare the numbering with perl's
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var_os("PORT_EVAL_TRACE").is_some()) {
+                let text = String::from_utf8_lossy(code).split_whitespace().collect::<Vec<_>>().join(" ");
+                let (file, line) = location();
+                let callers: Vec<String> = FRAMES.with(|f| f.borrow().callers.iter().rev().take(4).map(|c| format!("{}@{}", c.3, c.2)).collect());
+                eprintln!("EV {} [{}:{}] [{}] | {}", self.eval_count, file.as_deref().unwrap_or("-"), line, callers.join(" < "), text.chars().take(80).collect::<String>());
+            }
         }
         let saved = self.saved.len();
         self.want_stack.push(want);
@@ -1370,6 +1402,36 @@ impl Interp {
         WARNINGS_ON.with(|w| w.set(saved_warn));
         self.want_stack.pop();
         self.restore_locals(saved);
+        self.eval_result(r, want)
+    }
+
+    fn eval_snippet_inner(&mut self, code: &[u8], scope: &Rc<Scope>, want: Want) -> Result<Vec<Value>, Value> {
+        let block = self.compile_snippet(code)?;
+        let saved = self.saved.len();
+        self.want_stack.push(want);
+        // (the location is the caller's; nested blocks may move its line)
+        let saved_loc = location();
+        let r = self.exec_block_in(&block, scope.clone(), want);
+        set_location(saved_loc);
+        self.want_stack.pop();
+        self.restore_locals(saved);
+        self.eval_result(r, want)
+    }
+
+    /// A helper snippet, compiled once, without the line markers of its own
+    /// statements.
+    fn compile_snippet(&mut self, code: &[u8]) -> Result<Rc<Block>, Value> {
+        if let Some(b) = self.snippet_cache.get(&*self.package).and_then(|c| c.get(code)) {
+            return Ok(b.clone());
+        }
+        let block = parse::parse_program(code, &self.package).map_err(|e| Value::from(format!("{} in helper snippet line {}\n", e.msg, e.line)))?;
+        let b: Rc<Block> = Rc::new(block.into_iter().filter(|st| !matches!(st, Stmt::Line(_))).collect());
+        self.snippet_cache.entry(self.package.clone()).or_default().insert(code.to_vec(), b.clone());
+        Ok(b)
+    }
+
+    /// What a string eval or a snippet returns, from how its code ended.
+    fn eval_result(&mut self, r: ER<Vec<Value>>, want: Want) -> Result<Vec<Value>, Value> {
         match r {
             Ok(v) | Err(Flow::Return(v)) => Ok(fit(v, want)),
             Err(Flow::Die(e)) => Err(e),

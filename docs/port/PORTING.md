@@ -80,6 +80,7 @@ them; they are now shared):
 | `local $_`, `local $X`, `local $SIG{__WARN__}` | `pl::local_topic`, `pl::local_global`, `pl::local_sig_warn` |
 | `eval { ... }` | `pl::eval_block` (sets `$@`) |
 | `eval $string` at an eval site | `pl::eval_site_in(it, code, pkg, Some(runtime::file_scope(it, MODULE)), &[("val", v), ("self", et), ("@val", arr)], want)` |
+| a builtin a native can't call directly (`print $fh`, `pos()`, `chr`...), where the Perl runs no eval | `pl::snippet_site(...)` or `it.eval_snippet(...)`, never `eval_string`: a string eval takes a number in perl's `(eval N)` sequence, which user Perl sees (`__FILE__`, die locations) |
 | `print $fh LIST` | `pl::print_to` |
 | `Get16u`, `Get32u`, `ReadValue`, `SetByteOrder`... | already ported: call `crate::modules::exiftool::part2::get16u(...)` etc. directly |
 | `$$r`, `@$r`, `%$r` read under strict refs | `pl::sderef`, `pl::aderef`, `pl::hderef` (see "Faithful errors") |

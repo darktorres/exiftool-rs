@@ -97,7 +97,7 @@ fn chr(it: &mut Interp, c: &Value) -> ER<Value> {
     if (0..256).contains(&i) {
         return Ok(Value::bytes([i as u8]));
     }
-    let (v, _) = pl::eval_site(it, &s("chr($c)"), MODULE, &[("c", c.clone())], Want::Scalar);
+    let (v, _) = pl::snippet_site(it, &s("chr($c)"), MODULE, &[("c", c.clone())], Want::Scalar);
     Ok(v)
 }
 
