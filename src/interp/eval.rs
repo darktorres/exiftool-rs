@@ -132,8 +132,9 @@ pub fn here_at() -> String {
     format!(" at {} line {line}\n", file.as_deref().unwrap_or("-"))
 }
 
-fn push_caller(package: &Rc<str>, sub: Rc<str>) {
-    let (file, line) = location();
+/// A frame of `caller`: the calling package and location (the current one,
+/// read by the caller), and the sub called.
+fn push_caller_at(package: &Rc<str>, sub: Rc<str>, (file, line): (Option<Rc<str>>, u32)) {
     CALLERS.with(|c| c.borrow_mut().push((package.clone(), file, line, sub)));
 }
 
@@ -182,11 +183,27 @@ thread_local! {
     /// The name of `@_`.
     static UNDERSCORE: Rc<str> = Rc::from("_");
     static NAMES: RefCell<std::collections::HashSet<Rc<str>, rustc_hash::FxBuildHasher>> = RefCell::new(Default::default());
+    /// `NAMES` before its hash: the last name interned for each slot, by the
+    /// address of the text asked for (the natives declare literals), checked
+    /// against the text itself.
+    static NAMES_L1: RefCell<Vec<Option<Rc<str>>>> = RefCell::new(vec![None; NAMES_L1_SIZE]);
 }
+
+const NAMES_L1_SIZE: usize = 256;
 
 /// The shared copy of a variable name (a scope's names are not allocated
 /// at each declaration).
 pub fn intern(name: &str) -> Rc<str> {
+    let slot = ((name.as_ptr() as usize ^ name.len()) >> 2) & (NAMES_L1_SIZE - 1);
+    if let Some(r) = NAMES_L1.with(|c| c.borrow()[slot].as_ref().filter(|r| &***r == name).cloned()) {
+        return r;
+    }
+    let r = intern_slow(name);
+    NAMES_L1.with(|c| c.borrow_mut()[slot] = Some(r.clone()));
+    r
+}
+
+fn intern_slow(name: &str) -> Rc<str> {
     NAMES.with(|n| {
         let mut n = n.borrow_mut();
         if let Some(r) = n.get(name) {
@@ -496,11 +513,60 @@ struct Globals {
     /// variables): one created, rebound or removed. The memos made of
     /// them (`Interp::lex_memo`, `Interp::scope_memo`) hold for one count.
     lexicals_gen: u64,
+    /// Counts the changes to any binding but `$_`'s (a variable created,
+    /// rebound or removed): `Interp::global_cache` holds for one count.
+    bindings_gen: u64,
 }
 
 impl Default for Globals {
     fn default() -> Self {
-        Globals { map: HashMap::default(), topic: None, topic_key: Rc::from(TOPIC_KEY), lexicals_gen: 0 }
+        Globals { map: HashMap::default(), topic: None, topic_key: Rc::from(TOPIC_KEY), lexicals_gen: 0, bindings_gen: 0 }
+    }
+}
+
+/// An entry of `Interp::global_cache`: a package variable found by its
+/// name, given as a package and a name in it (or the qualified name alone).
+struct CachedGlobal {
+    gen: u64,
+    sigil: u8,
+    package: Box<str>,
+    name: Box<str>,
+    binding: Binding,
+}
+
+/// The entries of `Interp::global_cache` (a power of two).
+const GLOBAL_CACHE: usize = 1024;
+
+/// `(eval N)`, the name perl gives its Nth string eval.
+fn eval_name(n: usize) -> Rc<str> {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    let mut m = n;
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (m % 10) as u8;
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    let mut s = String::with_capacity(8 + digits.len() - i);
+    s.push_str("(eval ");
+    // (ASCII digits)
+    s.extend(digits[i..].iter().map(|&d| d as char));
+    s.push(')');
+    Rc::from(s)
+}
+
+/// A sigil as text, without a UTF-8 check for the usual ones.
+fn sigil_str(sigil: &[u8; 1]) -> &str {
+    match sigil[0] {
+        b'$' => "$",
+        b'@' => "@",
+        b'%' => "%",
+        b'&' => "&",
+        b'*' => "*",
+        _ => std::str::from_utf8(sigil).unwrap_or("?"),
     }
 }
 
@@ -559,6 +625,7 @@ impl Globals {
             self.topic.replace(b)
         } else {
             self.note(&k);
+            self.bindings_gen += 1;
             self.map.insert(k, b)
         }
     }
@@ -568,6 +635,7 @@ impl Globals {
             self.topic.take()
         } else {
             self.note(k);
+            self.bindings_gen += 1;
             self.map.remove(k)
         }
     }
@@ -619,6 +687,12 @@ pub struct Interp {
     lex_memo: HashMap<String, HashMap<String, Vec<(u8, Binding)>>>,
     scope_memo: HashMap<String, Rc<Scope>>,
     memo_gen: u64,
+    /// Package variables found by name (`global` of a qualified name,
+    /// `package_global`), direct-mapped by the address of the name's text
+    /// (the natives' names are literals) and checked against the name
+    /// itself: a lookup without building the key and hashing it. An entry
+    /// holds while `Globals::bindings_gen` is the one it was made at.
+    global_cache: Vec<Option<CachedGlobal>>,
     pub package: Rc<str>,
     /// The last successful match of the current dynamic scope: blocks,
     /// subs and loops put back the one before them when they end.
@@ -703,6 +777,8 @@ impl Drop for Interp {
     fn drop(&mut self) {
         let mut work: Vec<Value> = Vec::new();
         let mut scopes: Vec<Rc<Scope>> = Vec::new();
+        // (its bindings are the globals' own, or were: emptied here)
+        self.global_cache.clear();
         let binding = |b: Binding, work: &mut Vec<Value>| {
             work.push(match b {
                 Binding::Scalar(c) => Value::ScalarRef(c),
@@ -821,8 +897,10 @@ pub(crate) fn joined<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
         buf[i..i + p.len()].copy_from_slice(p.as_bytes());
         i += p.len();
     }
-    // (a concatenation of strs is UTF-8)
-    f(std::str::from_utf8(&buf[..n]).unwrap_or_default())
+    // SAFETY: buf[..n] is the concatenation of the parts, each a str, and a
+    // concatenation of UTF-8 strings is UTF-8 (checking it again cost more
+    // than the copy, on every package variable lookup).
+    f(unsafe { std::str::from_utf8_unchecked(&buf[..n]) })
 }
 
 /// Names that always live in `main::`.
@@ -846,6 +924,7 @@ impl Interp {
             lex_memo: HashMap::default(),
             scope_memo: HashMap::default(),
             memo_gen: 0,
+            global_cache: (0..GLOBAL_CACHE).map(|_| None).collect(),
             package: Rc::from("main"),
             last_match: None,
             pos: HashMap::default(),
@@ -956,7 +1035,7 @@ impl Interp {
     /// `with_gkey` with `package` as the current package.
     fn with_gkey_in<R>(package: &str, sigil: u8, name: &str, f: impl FnOnce(&str) -> R) -> R {
         let sg = [sigil];
-        let sg = std::str::from_utf8(&sg).unwrap_or("?");
+        let sg = sigil_str(&sg);
         if let Some(n) = name.strip_prefix("::") {
             joined(&[sg, "main::", n], f)
         } else if name_has(name, "::") {
@@ -973,6 +1052,25 @@ impl Interp {
         self.with_gkey(sigil, name, |k| Rc::from(k))
     }
 
+    /// The slot of `global_cache` for a name given as `package` and `name`.
+    fn global_slot(sigil: u8, package: &str, name: &str) -> usize {
+        let h = (name.as_ptr() as usize ^ name.len().rotate_left(20)).wrapping_add((package.as_ptr() as usize).wrapping_mul(31)) ^ sigil as usize;
+        (h ^ (h >> 12)) >> 3 & (GLOBAL_CACHE - 1)
+    }
+
+    /// The binding `global_cache` holds for the name, if it is current.
+    fn cached_global(&self, sigil: u8, package: &str, name: &str) -> Option<Binding> {
+        match &self.global_cache[Self::global_slot(sigil, package, name)] {
+            Some(e) if e.gen == self.globals.bindings_gen && e.sigil == sigil && &*e.name == name && &*e.package == package => Some(e.binding.clone()),
+            _ => None,
+        }
+    }
+
+    fn cache_global(&mut self, sigil: u8, package: &str, name: &str, binding: &Binding) {
+        let slot = Self::global_slot(sigil, package, name);
+        self.global_cache[slot] = Some(CachedGlobal { gen: self.globals.bindings_gen, sigil, package: package.into(), name: name.into(), binding: binding.clone() });
+    }
+
     /// A package variable, created on first use.
     pub fn global(&mut self, sigil: u8, name: &str) -> Binding {
         if matches!(sigil, b'@' | b'%') && matches!(name, "-" | "+" | "main::-" | "main::+" | "::-" | "::+") {
@@ -981,7 +1079,18 @@ impl Interp {
                 return b;
             }
         }
+        // (a qualified name is the same variable from any package; `$_` has
+        // a slot of its own, and `@-`/`%+` are worked out per match)
+        let cacheable = name_has(name, "::") && !(sigil == b'$' && matches!(name, "main::_" | "::_")) && !matches!(name, "main::-" | "main::+" | "::-" | "::+");
+        if cacheable {
+            if let Some(b) = self.cached_global(sigil, "", name) {
+                return b;
+            }
+        }
         if let Some(b) = self.with_gkey(sigil, name, |k| self.globals.get(k).cloned()) {
+            if cacheable {
+                self.cache_global(sigil, "", name, &b);
+            }
             return b;
         }
         let key = self.gkey(sigil, name);
@@ -1009,12 +1118,23 @@ impl Interp {
     /// its key built on the stack: `global` of the qualified name, without
     /// allocating it when the variable exists.
     pub fn package_global(&mut self, sigil: u8, package: &str, name: &str) -> Binding {
-        let sg = [sigil];
-        let sg = std::str::from_utf8(&sg).unwrap_or("?");
-        if let Some(b) = joined(&[sg, package, "::", name], |k| self.globals.get(k).cloned()) {
-            return b;
+        // ($_ is never asked for this way: `main`, `_` would be its key)
+        let cacheable = !(sigil == b'$' && package == "main" && name == "_");
+        if cacheable {
+            if let Some(b) = self.cached_global(sigil, package, name) {
+                return b;
+            }
         }
-        self.global(sigil, &format!("{package}::{name}"))
+        let sg = [sigil];
+        let sg = sigil_str(&sg);
+        let b = match joined(&[sg, package, "::", name], |k| self.globals.get(k).cloned()) {
+            Some(b) => b,
+            None => self.global(sigil, &format!("{package}::{name}")),
+        };
+        if cacheable {
+            self.cache_global(sigil, package, name, &b);
+        }
+        b
     }
 
     /// Empty the memos of file lexicals when one of those variables changed
@@ -1061,6 +1181,7 @@ impl Interp {
         // an existing variable is rebound in place, without a new key
         if let Some(slot) = Self::with_gkey_in(&self.package, sigil, name, |k| globals.get_mut(k)) {
             *slot = b;
+            globals.bindings_gen += 1;
             return;
         }
         let key = self.gkey(sigil, name);
@@ -1079,7 +1200,9 @@ impl Interp {
         if !name_has(name, LEXICAL_MARK) && !matches!(name, "-" | "+" | "main::-" | "main::+" | "::-" | "::+") {
             let globals = &mut self.globals;
             if let Some(slot) = Self::with_gkey_in(&self.package, sigil, name, |k| globals.get_mut(k)) {
-                return std::mem::replace(slot, b);
+                let old = std::mem::replace(slot, b);
+                globals.bindings_gen += 1;
+                return old;
             }
         }
         let old = self.global(sigil, name);
@@ -1184,7 +1307,7 @@ impl Interp {
         let saved_loc = location();
         // a file starts without warnings; a string eval has those of its site
         let saved_warn = WARNINGS_ON.with(|w| if name.is_some() { w.replace(None) } else { w.get() });
-        set_location((Some(name.unwrap_or_else(|| Rc::from(format!("(eval {})", self.eval_count)))), 1));
+        set_location((Some(name.unwrap_or_else(|| eval_name(self.eval_count))), 1));
         let r = self.exec_block_in(&block, scope.clone(), want);
         set_location(saved_loc);
         WARNINGS_ON.with(|w| w.set(saved_warn));
@@ -1339,7 +1462,7 @@ impl Interp {
                 // sub's location (pl::at moves the line); others (perl's own
                 // modules) keep their caller's, as XS and Carp report it
                 let saved_loc = location();
-                push_caller(&self.package, name.clone());
+                push_caller_at(&self.package, name.clone(), saved_loc.clone());
                 if let Some((file, line)) = self.native_location(name) {
                     set_location((Some(file), line));
                 }
@@ -1377,7 +1500,7 @@ impl Interp {
                     self.trace_depth += 1;
                 }
                 let saved_loc = location();
-                push_caller(&self.package, sub.name.clone().unwrap_or_else(|| Rc::from("main::__ANON__")));
+                push_caller_at(&self.package, sub.name.clone().unwrap_or_else(|| Rc::from("main::__ANON__")), saved_loc.clone());
                 let file = self.sub_files.get(&(Rc::as_ptr(sub) as usize)).cloned().or_else(|| saved_loc.0.clone());
                 set_location((file, saved_loc.1));
                 let r = self.call_perl(sub, scope, arr, want);
@@ -4294,6 +4417,8 @@ pub fn pairs_to_hash(vals: Vec<Value>) -> Hash {
 fn fit(mut v: Vec<Value>, want: Want) -> Vec<Value> {
     match want {
         Want::List => v,
+        // (a scalar call's single value is kept as it is: nearly every call)
+        _ if v.len() == 1 => v,
         _ => {
             let last = v.pop().unwrap_or_default();
             vec![last]

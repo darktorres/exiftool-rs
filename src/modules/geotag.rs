@@ -56,9 +56,7 @@ fn opt(it: &mut Interp, et: &Value, name: &str) -> ER<Value> {
 
 /// `$obj->Method(ARGS)` in void context (a statement).
 fn meth_void(it: &mut Interp, obj: &Value, name: &str, args: Vec<Value>) -> ER<()> {
-    let mut a = vec![obj.clone()];
-    a.extend(args);
-    it.call_method(obj, name, a, Want::Void)?;
+    it.call_method(obj, name, crate::pl::with_invocant(obj, args), Want::Void)?;
     Ok(())
 }
 

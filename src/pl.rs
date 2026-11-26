@@ -131,15 +131,32 @@ pub fn re(pat: &'static str, flags: &'static str) -> Re {
         /// The patterns of `re`, by the address of their text: a literal
         /// in the code, found without hashing the pattern itself.
         static BY_ADDR: std::cell::RefCell<rustc_hash::FxHashMap<LiteralKey, Rc<PerlRegex>>> = Default::default();
+        /// `BY_ADDR` before its hash, direct-mapped by the same key: a
+        /// pattern a native matches over and over is one slot away.
+        static L1: std::cell::RefCell<Vec<Option<(LiteralKey, Rc<PerlRegex>)>>> = std::cell::RefCell::new(vec![None; RE_L1]);
     }
     let key = (pat.as_ptr() as usize, pat.len(), flags.as_ptr() as usize, flags.len());
-    if let Some(r) = BY_ADDR.with(|c| c.borrow().get(&key).cloned()) {
+    let slot = ((key.0 >> 3) ^ (key.0 >> 13) ^ key.2) & (RE_L1 - 1);
+    if let Some(r) = L1.with(|c| match &c.borrow()[slot] {
+        Some((k, r)) if *k == key => Some(r.clone()),
+        _ => None,
+    }) {
         return Re(r);
     }
-    let r = pre::compile(pat.as_bytes(), flags).unwrap_or_else(|e| panic!("bad pattern /{pat}/: {e}"));
-    BY_ADDR.with(|c| c.borrow_mut().insert(key, r.clone()));
+    let r = match BY_ADDR.with(|c| c.borrow().get(&key).cloned()) {
+        Some(r) => r,
+        None => {
+            let r = pre::compile(pat.as_bytes(), flags).unwrap_or_else(|e| panic!("bad pattern /{pat}/: {e}"));
+            BY_ADDR.with(|c| c.borrow_mut().insert(key, r.clone()));
+            r
+        }
+    };
+    L1.with(|c| c.borrow_mut()[slot] = Some((key, r.clone())));
     Re(r)
 }
+
+/// The slots of `re`'s first cache (a power of two).
+const RE_L1: usize = 2048;
 
 /// A pattern built at run time (interpolated); errors are perl's die.
 pub fn re_dyn(pat: &[u8], flags: &str) -> ER<Re> {
@@ -274,16 +291,21 @@ pub fn split(re: &Re, subject: &Value, limit: i64) -> Vec<Value> {
 /// `$obj->Method(ARGS)` in scalar context (the sub may be ported or still
 /// interpreted).
 pub fn method(it: &mut Interp, obj: &Value, name: &str, args: Vec<Value>) -> ER<Value> {
-    let mut a = vec![obj.clone()];
+    Ok(it.call_method(obj, name, with_invocant(obj, args), Want::Scalar)?.pop().unwrap_or_default())
+}
+
+/// The arguments of a method call: the object first (made at its size: a
+/// `vec![obj]` extended reallocated at every call).
+pub fn with_invocant(obj: &Value, args: Vec<Value>) -> Vec<Value> {
+    let mut a = Vec::with_capacity(args.len() + 1);
+    a.push(obj.clone());
     a.extend(args);
-    Ok(it.call_method(obj, name, a, Want::Scalar)?.pop().unwrap_or_default())
+    a
 }
 
 /// `$obj->Method(ARGS)` in list context.
 pub fn method_list(it: &mut Interp, obj: &Value, name: &str, args: Vec<Value>) -> ER<Vec<Value>> {
-    let mut a = vec![obj.clone()];
-    a.extend(args);
-    it.call_method(obj, name, a, Want::List)
+    it.call_method(obj, name, with_invocant(obj, args), Want::List)
 }
 
 /// `Pkg::Func(ARGS)` in scalar context, by its full name.

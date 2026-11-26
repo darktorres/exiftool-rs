@@ -1434,7 +1434,10 @@ pub(crate) fn write_xmp_v(it: &mut Interp, et: &Value, dir_info: &Value, tag_tab
     let mut lang_tags: Vec<Value> = Vec::new();
     let write_group = dir_info.get("WriteGroup");
     let mut list = pl::method_list(it, et, "GetNewTagInfoList", vec![])?;
-    list.sort_by(by_tag_name_cmp);
+    // (by_tag_name_cmp, each name looked up once: the same comparisons)
+    let mut keyed: Vec<(Rc<[u8]>, Value)> = list.drain(..).map(|ti| (ti.get("Name").to_bytes(), ti)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    list.extend(keyed.into_iter().map(|(_, ti)| ti));
     for ti in list {
         if !pl::str_eq(&meth(it, et, "GetGroup", vec![ti.clone(), n(0)])?, "XMP") {
             continue;
@@ -2087,7 +2090,22 @@ pub(crate) fn write_xmp_v(it: &mut Interp, et: &Value, dir_info: &Value, tag_tab
     let ns_cur = Value::new_hash();
     let rdf_desc = lex_s(it, "rdfDesc");
     let mut path_list = keys(&capture);
-    path_list.sort_by(type_first_cmp);
+    // (type_first_cmp, each path's forms found once: the same comparisons)
+    let t = re(r"rdf:type$", "");
+    let mut keyed: Vec<(bool, Rc<[u8]>, Rc<[u8]>, Value)> = path_list
+        .drain(..)
+        .map(|p| {
+            let is_type = t.is_match(&p);
+            let short = if is_type { pl::substr(&p, 0, Some(-8)).to_bytes() } else { p.to_bytes() };
+            (is_type, p.to_bytes(), short, p)
+        })
+        .collect();
+    keyed.sort_by(|a, b| match (a.0, b.0) {
+        (true, false) => a.2.cmp(&b.1),
+        (false, true) => a.1.cmp(&b.2),
+        _ => a.1.cmp(&b.1),
+    });
+    path_list.extend(keyed.into_iter().map(|(_, _, _, p)| p));
     // order properties to write large values last if we have a MaxDataLen limit
     if max_data_len.truthy() && !path_list.is_empty() {
         let extended_res = lex_h(it, "extendedRes");

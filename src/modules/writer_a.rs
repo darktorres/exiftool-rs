@@ -94,11 +94,6 @@ fn cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     ops::str_cmp(a, b)
 }
 
-/// `$a <=> $b` (undef, as for NaN, counts as 0 in a sort block).
-fn ncmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-    ops::num_cmp(a, b).unwrap_or(std::cmp::Ordering::Equal)
-}
-
 /// `sort LIST`
 fn sort_str(mut v: Vec<Value>) -> Vec<Value> {
     v.sort_by(cmp);
@@ -156,9 +151,7 @@ fn bless(h: &Value, class: &str) {
 
 /// `$obj->Method(ARGS)` in void context.
 fn method_void(it: &mut Interp, obj: &Value, name: &str, args: Vec<Value>) -> ER<()> {
-    let mut a = vec![obj.clone()];
-    a.extend(args);
-    it.call_method(obj, name, a, Want::Void)?;
+    it.call_method(obj, name, crate::pl::with_invocant(obj, args), Want::Void)?;
     Ok(())
 }
 
@@ -192,11 +185,8 @@ fn print_out(it: &mut Interp, out: &Value, msg: Value) -> ER<()> {
 
 /// Concatenate several values (`"$a$b$c"`).
 fn cat(parts: &[&Value]) -> Value {
-    let mut v = Vec::new();
-    for p in parts {
-        v.extend_from_slice(&p.to_bytes());
-    }
-    Value::bytes(v)
+    let bytes: Vec<Rc<[u8]>> = parts.iter().map(|p| p.to_bytes()).collect();
+    Value::Str(crate::perl::value::rc_concat(bytes.iter().map(|b| &b[..])))
 }
 
 /// `return LIST`: the list, or its last element in scalar context (a list
@@ -1027,10 +1017,15 @@ impl ConvPattern {
 
     /// `$v =~ /$pattern/`
     fn is_match(&mut self, v: &Value) -> ER<bool> {
-        if let (Some(q), Value::Str(s)) = (&self.ascii, v) {
-            if s.is_ascii() {
-                return Ok(Self::ascii_match(self.kind, q, s));
-            }
+        let ascii = matches!(v, Value::Str(s) if s.is_ascii());
+        self.is_match_known(v, ascii)
+    }
+
+    /// `is_match` with `ascii` already known: whether `v` is a byte string
+    /// of ASCII.
+    fn is_match_known(&mut self, v: &Value, ascii: bool) -> ER<bool> {
+        if let (true, Some(q), Value::Str(s)) = (ascii, &self.ascii, v) {
+            return Ok(Self::ascii_match(self.kind, q, s));
         }
         if self.re.is_none() {
             self.re = Some(pl::re_dyn(&self.text, "")?);
@@ -1083,10 +1078,17 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
         let ignore_print_conv = my_hash(it, "ignorePrintConv");
         let mut found = false;
         let mut matches: i64 = 0;
+        // the hash's entries, each value's form known once for the four
+        // patterns (`values %$conv`, then `sort keys %$conv` below)
+        let entries: Vec<(Value, Value, bool)> = match &conv {
+            Value::HashRef(h) => h.borrow().iter().map(|(k, v)| (Value::Str(k.clone()), v.clone(), matches!(v, Value::Str(s) if s.is_ascii()))).collect(),
+            _ => Vec::new(),
+        };
+        let mut by_key: Option<Vec<usize>> = None;
         'pat: for pattern in patterns.iter_mut() {
             matches = 0;
-            for v in values(&conv) {
-                if pattern.is_match(&v)? {
+            for (_, v, ascii) in &entries {
+                if pattern.is_match_known(v, *ascii)? {
                     matches += 1;
                 }
             }
@@ -1106,11 +1108,18 @@ pub fn reverse_lookup(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
                     break;
                 }
             }
-            for k in sort_str(keys(&conv)) {
-                if !pattern.is_match(&conv.get(k.to_bytes()))? || ignore_print_conv.get(k.to_bytes()).truthy() {
+            // (sorted once: `sort keys` orders the keys the same each time)
+            let order = by_key.get_or_insert_with(|| {
+                let mut o: Vec<usize> = (0..entries.len()).collect();
+                o.sort_by(|&i, &j| cmp(&entries[i].0, &entries[j].0));
+                o
+            });
+            for &i in order.iter() {
+                let (k, v, ascii) = &entries[i];
+                if !pattern.is_match_known(v, *ascii)? || ignore_print_conv.get(k.to_bytes()).truthy() {
                     continue;
                 }
-                val = k;
+                val = k.clone();
                 found = true;
                 break 'pat;
             }
@@ -1723,7 +1732,7 @@ pub fn get_all_groups(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
         if pl::num_eq(&family, &n(6)) {
             let fnum = pl::pkg_hash(it, "Image::ExifTool::Exif::formatNumber");
             let mut k = keys(&fnum);
-            k.sort_by(|x, y| ncmp(&fnum.get(x.to_bytes()), &fnum.get(y.to_bytes())));
+            ops::sort_by_num_key(&mut k, |x| fnum.get(x.to_bytes()));
             return ret_sorted(k, want);
         }
         if pl::num_eq(&family, &n(8)) {
@@ -3914,7 +3923,7 @@ fn set_new_values_from_file_body(it: &mut Interp, a: Vec<Value>) -> ER<Vec<Value
     let (mut tags, mut prio) = (Vec::new(), Vec::new());
     let file_order = viv(&src_exif_tool, "FILE_ORDER");
     let mut ks = keys(&info);
-    ks.sort_by(|x, y| ncmp(&file_order.get(x.to_bytes()), &file_order.get(y.to_bytes())));
+    ops::sort_by_num_key(&mut ks, |x| file_order.get(x.to_bytes()));
     for k in ks {
         if re(r" ", "").is_match(&k) {
             tags.push(k);
@@ -5091,7 +5100,7 @@ fn set_new_value_body(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
     }
     // sort tag info list in reverse order of priority (highest number last)
     // so we get the highest priority error message in the end
-    tag_info_list.sort_by(|x, y| ncmp(&tag_priority.get(x.to_bytes()), &tag_priority.get(y.to_bytes())));
+    ops::sort_by_num_key(&mut tag_info_list, |x| tag_priority.get(x.to_bytes()));
     // must write any tags which also write other tags first
     if !write_also_list.is_empty() {
         write_also_list.extend(tag_info_list);

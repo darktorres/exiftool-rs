@@ -543,16 +543,67 @@ pub fn is_pc(it: &mut Interp, _a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
 }
 
 /// `IsFloat` on a value, translating ',' to '.' in it as the Perl does.
-fn is_float_mut(v: &mut Value) -> bool {
-    if re(r"^[+-]?(?=\d|\.\d)\d*(\.\d*)?([Ee]([+-]?\d+))?$", "").is_match(v) {
+pub(crate) fn is_float_mut(v: &mut Value) -> bool {
+    // (a character string beyond ASCII matches in UTF mode, where \d is any
+    // Unicode digit: the regexes; otherwise their test on the bytes)
+    let (b, chars) = v.str_form();
+    let ascii = !chars || b.is_ascii();
+    if if ascii { float_form(&b, b'.') } else { re(r"^[+-]?(?=\d|\.\d)\d*(\.\d*)?([Ee]([+-]?\d+))?$", "").is_match(v) } {
         return true;
     }
     // allow comma separators (for other locales)
-    if !re(r"^[+-]?(?=\d|,\d)\d*(,\d*)?([Ee]([+-]?\d+))?$", "").is_match(v) {
+    if !(if ascii { float_form(&b, b',') } else { re(r"^[+-]?(?=\d|,\d)\d*(,\d*)?([Ee]([+-]?\d+))?$", "").is_match(v) }) {
         return false;
     }
     tr(v, b",", b".", ""); // but translate ',' to '.'
     true
+}
+
+/// `/^[+-]?(?=\d|S\d)\d*(S\d*)?([Ee]([+-]?\d+))?$/` on bytes, S the decimal
+/// separator; `$` at the end or before a final newline.
+fn float_form(b: &[u8], sep: u8) -> bool {
+    let b = b.strip_suffix(b"\n").unwrap_or(b);
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    if !(digit(i) || (b.get(i) == Some(&sep) && digit(i + 1))) {
+        return false;
+    }
+    while digit(i) {
+        i += 1;
+    }
+    if b.get(i) == Some(&sep) {
+        i += 1;
+        while digit(i) {
+            i += 1;
+        }
+    }
+    if matches!(b.get(i), Some(b'E' | b'e')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let start = j;
+        while digit(j) {
+            j += 1;
+        }
+        if j == start {
+            return false;
+        }
+        i = j;
+    }
+    i == b.len()
+}
+
+/// `/^[+-]?\d+$/` (IsInt), on the bytes unless a character string beyond
+/// ASCII (see is_float_mut).
+pub(crate) fn is_int_value(v: &Value) -> bool {
+    let (b, chars) = v.str_form();
+    if chars && !b.is_ascii() {
+        return re(r"^[+-]?\d+$", "").is_match(v);
+    }
+    let b = b.strip_suffix(b"\n").unwrap_or(&b[..]);
+    let b = b.strip_prefix(b"+").or_else(|| b.strip_prefix(b"-")).unwrap_or(b);
+    !b.is_empty() && b.iter().all(u8::is_ascii_digit)
 }
 
 /// Utilities to check for numerical types
@@ -569,7 +620,7 @@ pub fn is_float(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
 }
 
 pub fn is_int(_it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
-    ret(Value::from(re(r"^[+-]?\d+$", "").is_match(&arg(&a, 0))))
+    ret(Value::from(is_int_value(&arg(&a, 0))))
 }
 
 pub fn is_hex(_it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {

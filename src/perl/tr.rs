@@ -145,7 +145,32 @@ impl Tr {
 
 /// `$s =~ tr/SEARCH/REPLACE/flags`: the new string and the count.
 pub fn tr(s: &[u8], search: &[u8], replace: &[u8], flags: &str) -> (Vec<u8>, usize) {
-    Tr::new(search, replace, flags).apply(s, flags.contains('s'))
+    cached(search, replace, flags).apply(s, flags.contains('s'))
+}
+
+/// The table of `tr/SEARCH/REPLACE/flags`, made once per thread: the code
+/// runs the same few over and over (a table is 256 entries to fill).
+fn cached(search: &[u8], replace: &[u8], flags: &str) -> std::rc::Rc<Tr> {
+    type Key = (Vec<u8>, Vec<u8>, String);
+    thread_local! {
+        static TABLES: std::cell::RefCell<rustc_hash::FxHashMap<Key, std::rc::Rc<Tr>>> = Default::default();
+    }
+    // (a tr built from data could have endless variants: the cache starts
+    // over when full)
+    const MAX: usize = 1024;
+    TABLES.with(|t| {
+        let mut t = t.borrow_mut();
+        let key: Key = (search.to_vec(), replace.to_vec(), flags.to_string());
+        if let Some(tr) = t.get(&key) {
+            return tr.clone();
+        }
+        if t.len() >= MAX {
+            t.clear();
+        }
+        let tr = std::rc::Rc::new(Tr::new(search, replace, flags));
+        t.insert(key, tr.clone());
+        tr
+    })
 }
 
 /// `tr///` on a character string (its UTF-8 form), with lists of
@@ -153,7 +178,7 @@ pub fn tr(s: &[u8], search: &[u8], replace: &[u8], flags: &str) -> (Vec<u8>, usi
 /// 0xFF is kept, or, with `c` (it is in the complement), deleted with `d`
 /// or replaced by the last character of the replacement list.
 pub fn tr_chars(s: &[u8], search: &[u8], replace: &[u8], flags: &str) -> (Vec<u8>, usize) {
-    let t = Tr::new(search, replace, flags);
+    let t = cached(search, replace, flags);
     let squeeze = flags.contains('s');
     let wide = if flags.contains('c') {
         if flags.contains('d') {

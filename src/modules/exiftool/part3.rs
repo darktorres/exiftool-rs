@@ -109,9 +109,7 @@ fn seq(a: &Value, b: &Value) -> bool {
 
 /// `$obj->Method(ARGS)` in a given context.
 fn meth(it: &mut Interp, obj: &Value, name: &str, args: Vec<Value>, want: Want) -> ER<Vec<Value>> {
-    let mut a = vec![obj.clone()];
-    a.extend(args);
-    it.call_method(obj, name, a, want)
+    it.call_method(obj, name, crate::pl::with_invocant(obj, args), want)
 }
 
 /// `&$code(ARGS)`: a code reference, or a sub name (`no strict 'refs'`).

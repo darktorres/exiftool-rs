@@ -163,9 +163,7 @@ fn last_cap(it: &Interp, i: usize) -> Value {
 
 /// `$obj->Method(ARGS)` in void context.
 fn method_void(it: &mut Interp, obj: &Value, name: &str, args: Vec<Value>) -> ER<()> {
-    let mut a = vec![obj.clone()];
-    a.extend(args);
-    it.call_method(obj, name, a, Want::Void)?;
+    it.call_method(obj, name, crate::pl::with_invocant(obj, args), Want::Void)?;
     Ok(())
 }
 
@@ -1147,6 +1145,33 @@ pub fn get_group(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Value>> {
             tag_info.set("GotGroups", n(1));
         }
         let or = |x: Value, y: Value| if x.truthy() { x } else { y };
+        // A family of one digit, 0 to 2 (GetGroup($tag, 1): nearly every
+        // call): what the general path below returns for it, without the
+        // list of all the families it builds and drops. 0 and 2 return
+        // early there; 1 is $groups[1], with its dynamic name.
+        let digit = match &family {
+            Value::Int(i @ 0..=2) => Some(*i as u8),
+            Value::Str(s) if s.len() == 1 && (b'0'..=b'2').contains(&s[0]) => Some(s[0] - b'0'),
+            _ => None,
+        };
+        if let Some(d) = digit {
+            const G: [&str; 3] = ["G0", "G1", "G2"];
+            const K: [&str; 3] = ["0", "1", "2"];
+            if d != 1 {
+                return ret(or(ex.get(G[d as usize]), groups_h.get(K[d as usize])));
+            }
+            let mut g1 = groups_h.get("1");
+            if !by_tag_info {
+                let e = ex.get("G1");
+                if e.truthy() {
+                    g1 = match re(r"^\+(.*)", "").m(&e) {
+                        Some(c) => pl::concat(&g1, &cap(&c, 1)),
+                        None => e,
+                    };
+                }
+            }
+            return ret(or(g1, pl::s("")));
+        }
         if !family.is_undef() && !pl::str_eq(&family, "-1") {
             if re(r"[^\d]", "").is_match(&family) {
                 families = re(r"\d+", "").all(&family);
@@ -2221,6 +2246,19 @@ pub fn options(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
 
 fn options_body(it: &mut Interp, a: Vec<Value>) -> ER<Vec<Value>> {
     let self_ = arg(&a, 0);
+    // A getter of an option named as it is kept (`$et->Options('Verbose')`,
+    // most calls): its value, as the loop below gives it then.
+    if a.len() == 2 {
+        let options = self_.get("OPTIONS");
+        let key = arg(&a, 1).to_bytes();
+        if options.exists(&key) {
+            let mut old_val = options.get(&key);
+            if ref_of(&old_val) == "HASH" && (&key[..] == b"Compact" || &key[..] == b"XMPShorthand") {
+                old_val = old_val.get(&key);
+            }
+            return ret(old_val);
+        }
+    }
     let mut args: std::collections::VecDeque<Value> = a.into_iter().skip(1).collect();
     let options = self_.get("OPTIONS");
     let mut old_val = Value::Undef;

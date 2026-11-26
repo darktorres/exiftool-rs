@@ -298,7 +298,7 @@ fn find_tag_info_body(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
     }
     while lookup.truthy() {
         let mut nums = keys(&lookup);
-        nums.sort_by(|x, y| ops::num_cmp(x, y).unwrap_or(std::cmp::Ordering::Equal));
+        ops::sort_by_num_key(&mut nums, Value::clone);
         for table_num in nums {
             let table = pl::call(it, "Image::ExifTool::GetTagTable", vec![table_list.at(table_num.to_i64())])?;
             let le = lookup.get(table_num.to_bytes());

@@ -53,9 +53,7 @@ fn call_void(it: &mut Interp, name: &str, args: Vec<Value>) -> ER<()> {
 
 /// A method called as a statement (void context).
 fn meth_void(it: &mut Interp, obj: &Value, name: &str, args: Vec<Value>) -> ER<()> {
-    let mut a = vec![obj.clone()];
-    a.extend(args);
-    it.call_method(obj, name, a, Want::Void)?;
+    it.call_method(obj, name, crate::pl::with_invocant(obj, args), Want::Void)?;
     Ok(())
 }
 

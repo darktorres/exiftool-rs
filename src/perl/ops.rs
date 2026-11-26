@@ -226,7 +226,20 @@ pub fn neg(a: &Value) -> Value {
 
 /// `<=>`: -1, 0, 1, or undef when either side is NaN.
 pub fn num_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    let (x, y) = (numeric(a), numeric(b));
+    num_cmp_numbers(numeric(a), numeric(b))
+}
+
+/// `sort { KEY($a) <=> KEY($b) } LIST` (an incomparable NaN as equal), each
+/// element's number found once instead of at each comparison: the same
+/// comparisons of the same numbers, so the same order.
+pub fn sort_by_num_key<T>(list: &mut Vec<T>, mut key: impl FnMut(&T) -> Value) {
+    let mut keyed: Vec<(Number, T)> = list.drain(..).map(|v| (numeric(&key(&v)), v)).collect();
+    keyed.sort_by(|a, b| num_cmp_numbers(a.0, b.0).unwrap_or(std::cmp::Ordering::Equal));
+    list.extend(keyed.into_iter().map(|(_, v)| v));
+}
+
+/// `<=>` of two numbers.
+pub fn num_cmp_numbers(x: Number, y: Number) -> Option<std::cmp::Ordering> {
     match (x, y) {
         (Number::Int(i), Number::Int(j)) => Some(i.cmp(&j)),
         (Number::UInt(i), Number::UInt(j)) => Some(i.cmp(&j)),
@@ -240,13 +253,11 @@ pub fn num_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 /// `$a . $b`: a character string when either is one (the other upgraded).
 pub fn concat(a: &Value, b: &Value) -> Value {
     if a.is_utf8() || b.is_utf8() {
-        let mut s = a.utf8_bytes().to_vec();
-        s.extend_from_slice(&b.utf8_bytes());
-        return Value::chars(s);
+        let (x, y) = (a.utf8_bytes(), b.utf8_bytes());
+        return Value::UStr(crate::perl::value::rc_concat([&x[..], &y[..]].into_iter()));
     }
-    let mut s = a.to_bytes().to_vec();
-    s.extend_from_slice(&b.to_bytes());
-    Value::bytes(s)
+    let (x, y) = (a.to_bytes(), b.to_bytes());
+    Value::Str(crate::perl::value::rc_concat([&x[..], &y[..]].into_iter()))
 }
 
 /// `$a x $n` for a scalar.

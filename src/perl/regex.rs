@@ -12,7 +12,12 @@ use std::rc::Rc;
 
 /// A compiled pattern.
 pub struct PerlRegex {
+    /// (JIT compiled at once, not after a few matches: without JIT, PCRE2
+    /// keeps some 20 KB of match frames in each pattern's match data, and
+    /// the caches hold thousands of patterns)
     re: pcre2::bytes::Regex,
+    /// A pattern simple enough to be tested without PCRE2 (`Simple`).
+    simple: Option<Simple>,
     /// Number of capture groups (without group 0).
     pub groups: usize,
     /// Named groups and their index, for `%+`.
@@ -165,7 +170,155 @@ fn build_jit(pattern: &[u8], pat_utf8: bool, flags: &str, utf: bool, jit: bool) 
     let re = b.build(&text).map_err(|e| perl_message_at(pattern, &e, prefix.len()))?;
     let names = re.capture_names().to_vec();
     let groups = re.captures_len().saturating_sub(1);
-    Ok(Rc::new(PerlRegex { re, groups, names, utf, source: pattern.to_vec(), flags: flags.to_string(), locs: RefCell::new(None) }))
+    let simple = if utf { None } else { Simple::of(pattern, flags) };
+    Ok(Rc::new(PerlRegex { re, simple, groups, names, utf, source: pattern.to_vec(), flags: flags.to_string(), locs: RefCell::new(None) }))
+}
+
+/// A pattern whose test needs no regex engine: literal alternatives,
+/// anchored or not (`^(XMP|QuickTime)$`, `^Group`, `rdf:type$`, `:`), or
+/// one character class anywhere (`[^\d]`, `[?*]`). Only for patterns of
+/// ASCII without modifiers but `s`, matched against bytes (not in UTF mode).
+/// `$` matches at the end or before a newline that ends the subject, as in
+/// perl.
+#[derive(Debug)]
+enum Simple {
+    Literals { alts: Vec<Vec<u8>>, start: bool, end: bool },
+    Class { set: Box<[bool; 256]>, negate: bool },
+}
+
+impl Simple {
+    fn of(pattern: &[u8], flags: &str) -> Option<Simple> {
+        // (`s` changes what `.` matches, and these have no `.`; the others
+        // are the caller's: g, o, e, r)
+        if flags.chars().any(|c| matches!(c, 'i' | 'm' | 'x' | 'n' | 'a' | 'u' | 'l' | 'd' | 'p')) || !pattern.is_ascii() {
+            return None;
+        }
+        if pattern.first() == Some(&b'[') {
+            return Self::class(pattern);
+        }
+        let (start, rest) = match pattern.strip_prefix(b"^") {
+            Some(r) => (true, r),
+            None => (false, pattern),
+        };
+        // a final `$` not escaped (an odd number of backslashes before it)
+        let (end, body) = match rest.strip_suffix(b"$") {
+            Some(b) if b.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 0 => (true, b),
+            _ => (false, rest),
+        };
+        let inner = if let Some(g) = body.strip_prefix(b"(").and_then(|b| b.strip_suffix(b")")) {
+            g.strip_prefix(b"?:").unwrap_or(g)
+        } else {
+            body
+        };
+        let alts = if inner.len() == body.len() {
+            // no group: one literal (an alternation without a group is not
+            // anchored as a whole)
+            vec![Self::literal(body)?]
+        } else {
+            inner.split(|&c| c == b'|').map(Self::literal).collect::<Option<Vec<_>>>()?
+        };
+        Some(Simple::Literals { alts, start, end })
+    }
+
+    /// The bytes a literal pattern matches: no metacharacter, escapes of
+    /// punctuation only.
+    fn literal(p: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(p.len());
+        let mut i = 0;
+        while i < p.len() {
+            let c = p[i];
+            if c == b'\\' {
+                let e = *p.get(i + 1)?;
+                if e.is_ascii_alphanumeric() || e.is_ascii_whitespace() {
+                    return None;
+                }
+                out.push(e);
+                i += 2;
+                continue;
+            }
+            if b"^$.|?*+()[]{}".contains(&c) || c.is_ascii_control() {
+                return None;
+            }
+            out.push(c);
+            i += 1;
+        }
+        Some(out)
+    }
+
+    /// `[...]` alone: literal characters, ranges of them, `\d`, escaped
+    /// punctuation; `^` first negates.
+    fn class(p: &[u8]) -> Option<Simple> {
+        let body = p.strip_prefix(b"[")?.strip_suffix(b"]")?;
+        let (negate, body) = match body.strip_prefix(b"^") {
+            Some(b) => (true, b),
+            None => (false, body),
+        };
+        if body.is_empty() || body.first() == Some(&b']') {
+            return None;
+        }
+        let mut set = Box::new([false; 256]);
+        let mut items: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < body.len() {
+            let c = body[i];
+            if c == b'\\' {
+                let e = *body.get(i + 1)?;
+                if e == b'd' {
+                    for d in b'0'..=b'9' {
+                        set[d as usize] = true;
+                    }
+                    i += 2;
+                    // (a range may not start or end at a class)
+                    if body.get(i) == Some(&b'-') && i + 1 < body.len() {
+                        return None;
+                    }
+                    continue;
+                }
+                if e.is_ascii_alphanumeric() || e.is_ascii_whitespace() {
+                    return None;
+                }
+                items.push(e);
+                i += 2;
+            } else if c == b'[' || c == b']' || c.is_ascii_control() {
+                // ([: :] classes, nested or unescaped brackets: PCRE2's)
+                return None;
+            } else if c == b'-' && !items.is_empty() && i + 1 < body.len() {
+                let lo = items.pop()?;
+                let hi = body[i + 1];
+                if hi == b'\\' || hi == b'[' || hi == b']' || hi < lo {
+                    return None;
+                }
+                for x in lo..=hi {
+                    set[x as usize] = true;
+                }
+                i += 2;
+            } else {
+                items.push(c);
+                i += 1;
+            }
+        }
+        for x in items {
+            set[x as usize] = true;
+        }
+        Some(Simple::Class { set, negate })
+    }
+
+    fn is_match(&self, s: &[u8]) -> bool {
+        match self {
+            Simple::Class { set, negate } => s.iter().any(|&b| set[b as usize] != *negate),
+            Simple::Literals { alts, start, end } => alts.iter().any(|a| {
+                let a = &a[..];
+                // `$`: the end, or before a final newline
+                let at_end = |t: &[u8]| t.ends_with(a) || t.strip_suffix(b"\n").is_some_and(|u| u.ends_with(a));
+                match (start, end) {
+                    (true, true) => s == a || s.strip_suffix(b"\n") == Some(a),
+                    (true, false) => s.starts_with(a),
+                    (false, true) => at_end(s),
+                    (false, false) => a.is_empty() || s.windows(a.len()).any(|w| w == a),
+                }
+            }),
+        }
+    }
 }
 
 /// In a character class, perl takes a `-` next to a class escape
@@ -475,6 +628,9 @@ impl PerlRegex {
     }
 
     pub fn is_match(&self, subject: &[u8]) -> bool {
+        if let Some(s) = &self.simple {
+            return s.is_match(subject);
+        }
         self.re.is_match(subject).unwrap_or(false)
     }
 

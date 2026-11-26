@@ -1042,9 +1042,7 @@ fn diff(it: &mut Interp, st: &mut St) -> ER<()> {
                 }
                 if dupl.len() > 1 {
                     let order = et.get_or_new_hash("FILE_ORDER");
-                    dupl.sort_by(|a, b| {
-                        crate::perl::ops::num_cmp(&order.get(a.to_bytes()), &order.get(b.to_bytes())).unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    crate::perl::ops::sort_by_num_key(&mut dupl, |a| order.get(a.to_bytes()));
                 }
             }
             let mut skip = false;

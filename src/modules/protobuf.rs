@@ -67,6 +67,52 @@ fn get_bytes1(it: &mut Interp, dir_info: &Value, nb: i64) -> ER<Value> {
 ///   (necessary for cases where a signed integer exceeds $intMax)
 pub fn var_int(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
     let dir_info = arg(&a, 0);
+    // The usual case, a byte string and a Pos within it: GetBytes($dirInfo,1)
+    // for each byte read here from the string itself (the same checks, Pos
+    // past each byte read), without a call, two hash lookups and a new
+    // string per byte.
+    pl::at(46);
+    let data = pl::sderef(&dir_info.get("DataPt"))?;
+    if let (Value::Str(data), Value::Int(p0 @ 0..)) = (&data, dir_info.get("Pos")) {
+        let len = data.len() as i64;
+        let mut pos = p0;
+        let next = |pos: &mut i64| -> Option<i64> {
+            if *pos + 1 > len {
+                return None;
+            }
+            let b = data[*pos as usize] as i64;
+            *pos += 1;
+            Some(b)
+        };
+        let Some(mut b) = next(&mut pos) else { return pl::ret_undef() };
+        let mut val = n(b & 0x7f);
+        dir_info.set("Bit0", n(b & 0x7f & 0x01));
+        let mut mult = n(128);
+        let mut i = 0;
+        let r = loop {
+            if b & 0x80 == 0 {
+                break Some(val);
+            }
+            let Some(nb) = next(&mut pos) else { break None };
+            b = nb;
+            val = pl::add(&val, &pl::mul(&n(b & 0x7f), &mult));
+            if b & 0x80 == 0 {
+                break Some(val);
+            }
+            i += 1;
+            if i > 32 {
+                break None; // set a reasonable limit
+            }
+            mult = pl::mul(&mult, &n(128)); // (Note: don't use integer bit shift to avoid integer overflow)
+        };
+        if pos != p0 {
+            dir_info.set("Pos", n(pos));
+        }
+        return match r {
+            Some(v) => pl::ret(v),
+            None => pl::ret_undef(),
+        };
+    }
     let mut buff = get_bytes1(it, &dir_info, 1)?;
     if buff.is_undef() {
         return pl::ret_undef();

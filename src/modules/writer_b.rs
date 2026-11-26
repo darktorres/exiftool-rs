@@ -1410,15 +1410,15 @@ pub fn set_double(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
 }
 
 /// `IsFloat($val)`, which may change commas to decimals in `$val`.
-fn is_float(it: &mut Interp, val: &mut Value) -> ER<bool> {
-    let mut args = [val.clone()];
-    let r = call_mut(it, "Image::ExifTool::IsFloat", &mut args, Want::Scalar)?;
-    *val = args[0].clone();
-    Ok(r.last().is_some_and(|v| v.truthy()))
+/// `IsFloat($val)`, which may change `$val` (commas to decimal points):
+/// the port of the sub, called directly (it was called by name, with
+/// `$val` aliased, for that change).
+fn is_float(_it: &mut Interp, val: &mut Value) -> ER<bool> {
+    Ok(part2::is_float_mut(val))
 }
 
-fn is_int(it: &mut Interp, val: &Value) -> ER<bool> {
-    Ok(c1(it, part2::is_int, vec![val.clone()])?.truthy())
+fn is_int(_it: &mut Interp, val: &Value) -> ER<bool> {
+    Ok(part2::is_int_value(val))
 }
 
 fn is_hex(it: &mut Interp, val: &Value) -> ER<bool> {

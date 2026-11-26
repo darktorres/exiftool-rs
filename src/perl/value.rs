@@ -47,6 +47,25 @@ pub enum Value {
 /// rely on it: Perl's own order is random.
 pub type Hash = indexmap_lite::IndexMap;
 
+/// The concatenation of `parts`, made in place in its `Rc`: one allocation
+/// (`Rc::from` a `Vec` copies the bytes into a new one).
+pub fn rc_concat<'a>(parts: impl Iterator<Item = &'a [u8]> + Clone) -> Rc<[u8]> {
+    let n: usize = parts.clone().map(<[u8]>::len).sum();
+    let mut rc = Rc::<[u8]>::new_uninit_slice(n);
+    // (just made: no other reference to it)
+    let dst = Rc::get_mut(&mut rc).expect("a new Rc is unique");
+    let mut at = 0;
+    for p in parts {
+        let d = &mut dst[at..at + p.len()];
+        // SAFETY: d and p have p.len() bytes each, and d (the new Rc's) does
+        // not overlap p.
+        unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), d.as_mut_ptr().cast::<u8>(), p.len()) };
+        at += p.len();
+    }
+    // SAFETY: the n bytes were all written above (the parts' lengths sum to n).
+    unsafe { rc.assume_init() }
+}
+
 impl Value {
     /// A string value from bytes.
     pub fn bytes(b: impl AsRef<[u8]>) -> Value {
@@ -147,6 +166,17 @@ impl Value {
             // (and -0 prints 0, as format_nv)
             Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => text::int(*n as i64),
             Value::Num(n) => Rc::from(format_nv(*n).into_bytes()),
+            // (a hash keeps its text: see RefText)
+            Value::HashRef(r) => {
+                let h = r.borrow();
+                let addr = Rc::as_ptr(r) as *const u8 as usize;
+                if let Some(t) = h.ref_text.get(addr, &h.blessed) {
+                    return t;
+                }
+                let t = text::reference(h.blessed.as_deref(), "HASH", addr);
+                h.ref_text.set(addr, h.blessed.clone(), t.clone());
+                t
+            }
             _ => match self.ref_parts() {
                 Some((class, kind, addr)) => text::reference(class.as_deref(), kind, addr),
                 None => Rc::from(self.to_string().into_bytes()),
@@ -295,11 +325,11 @@ pub fn grok_number(s: &[u8]) -> (Number, Grok) {
         }
         _ => false,
     };
-    // Inf / Infinity / NaN, case-insensitive.
+    // Inf / Infinity / NaN, case-insensitive (compared in place: this runs
+    // for every number read from a string).
     let rest = &s[i..];
-    let lower: Vec<u8> = rest.iter().take(8).map(u8::to_ascii_lowercase).collect();
     for (word, val) in [(&b"infinity"[..], f64::INFINITY), (b"inf", f64::INFINITY), (b"nan", f64::NAN)] {
-        if lower.starts_with(word) {
+        if rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word) {
             let end = i + word.len();
             let v = if neg { -val } else { val };
             return (Number::Float(v), finish(s, end));
@@ -342,8 +372,17 @@ pub fn grok_number(s: &[u8]) -> (Number, Grok) {
             is_float = true;
         }
     }
-    let text = std::str::from_utf8(&s[start..i]).unwrap_or("0");
     let grok = finish(s, i);
+    // an integer of at most 18 digits fits an IV: read without parsing text
+    // (what text.parse gives below)
+    if !is_float && int_digits <= 18 {
+        let v = s[int_start..int_start + int_digits].iter().fold(0i64, |v, d| v * 10 + (d - b'0') as i64);
+        if v == 0 && neg {
+            return (Number::Float(-0.0), grok);
+        }
+        return (Number::Int(if neg { -v } else { v }), grok);
+    }
+    let text = std::str::from_utf8(&s[start..i]).unwrap_or("0");
     if !is_float {
         // An integer that fits an IV stays an integer; a larger one is an NV.
         // "-0" is perl's negative zero NV.
@@ -417,7 +456,8 @@ impl fmt::Display for Value {
 /// The string forms `to_bytes` makes without `fmt`: decimal integers,
 /// references, the empty string. Each is a new string, as before: none is
 /// shared, since a string's identity tells pos() whether a variable still
-/// holds the value it was set on (`PosTag`).
+/// holds the value it was set on (`PosTag`). (A hash's reference text is
+/// the exception, kept by the hash: nothing matches `/g` on one.)
 mod text {
     use std::rc::Rc;
 
@@ -545,11 +585,17 @@ pub mod indexmap_lite {
     /// it); the holes are squeezed out once they are half the slots, so a
     /// removal costs O(1) amortized, the order of the others is kept, and
     /// the slots stay within twice the entries.
+    ///
+    /// A small hash (most of ExifTool's: a tag's information, a new value's,
+    /// a group list) is searched through its slots, without an index: hashing
+    /// the key and probing cost more than comparing a few keys. The index is
+    /// made when the hash grows past `SMALL` keys, and kept from then on.
     #[derive(Default, Clone, Debug)]
     pub struct IndexMap {
         slots: Vec<Option<(Rc<[u8]>, Value)>>,
-        /// The slot of each key.
+        /// The slot of each key, once `indexed` (empty before).
         index: HashMap<Rc<[u8]>, usize>,
+        indexed: bool,
         /// The holes in `slots`.
         holes: usize,
         /// The package this hash is blessed into (`bless`).
@@ -558,14 +604,79 @@ pub mod indexmap_lite {
         /// 0xFF (held in UTF-8; perl's UTF-8 keys): `keys` gives them back
         /// as character strings. None for almost every hash.
         utf8_keys: Option<Box<rustc_hash::FxHashSet<Rc<[u8]>>>>,
+        /// The text of a reference to this hash, once made (`Value::to_bytes`).
+        pub ref_text: RefText,
+    }
+
+    /// The most keys a hash holds without its index.
+    const SMALL: usize = 8;
+
+    /// The text of a reference to a hash (`Class=HASH(0x...)`), kept with the
+    /// address and class it was made for: a hash used as a key (a tag's
+    /// information in NEW_VALUE) is turned into it over and over. It holds
+    /// only for that address and class, so a `bless` or a hash moved into
+    /// another container makes it anew; a copy of the hash starts without it.
+    #[derive(Default)]
+    pub struct RefText(std::cell::RefCell<Option<(usize, Option<Rc<str>>, Rc<[u8]>)>>);
+
+    impl Clone for RefText {
+        fn clone(&self) -> Self {
+            RefText::default()
+        }
+    }
+
+    impl std::fmt::Debug for RefText {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("RefText")
+        }
+    }
+
+    impl RefText {
+        pub fn get(&self, addr: usize, class: &Option<Rc<str>>) -> Option<Rc<[u8]>> {
+            match &*self.0.borrow() {
+                Some((a, c, t)) if *a == addr && c == class => Some(t.clone()),
+                _ => None,
+            }
+        }
+
+        pub fn set(&self, addr: usize, class: Option<Rc<str>>, text: Rc<[u8]>) {
+            *self.0.borrow_mut() = Some((addr, class, text));
+        }
     }
 
     impl IndexMap {
         /// An empty hash with room for `n` keys (a dump's tables).
         pub fn with_capacity(n: usize) -> Self {
             let mut index = HashMap::default();
-            index.reserve(n);
-            IndexMap { slots: Vec::with_capacity(n), index, holes: 0, blessed: None, utf8_keys: None }
+            let indexed = n > SMALL;
+            if indexed {
+                index.reserve(n);
+            }
+            IndexMap { slots: Vec::with_capacity(n), index, indexed, holes: 0, blessed: None, utf8_keys: None, ref_text: RefText::default() }
+        }
+
+        /// The slot of key `k`.
+        #[inline]
+        fn find(&self, k: &[u8]) -> Option<usize> {
+            if self.indexed {
+                self.index.get(k).copied()
+            } else {
+                // (the length and first byte compared inline: most keys differ
+                // there, without a call to memcmp)
+                let first = k.first().copied();
+                self.slots.iter().position(|s| matches!(s, Some((key, _)) if key.len() == k.len() && key.first().copied() == first && key[..] == *k))
+            }
+        }
+
+        /// Make the index of the slots (the hash grew past SMALL keys).
+        fn build_index(&mut self) {
+            self.indexed = true;
+            self.index.reserve(self.slots.len());
+            for (j, s) in self.slots.iter().enumerate() {
+                if let Some((key, _)) = s {
+                    self.index.insert(key.clone(), j);
+                }
+            }
         }
 
         /// Note that key `k` (the UTF-8 form) is a character string's.
@@ -583,24 +694,29 @@ pub mod indexmap_lite {
         }
 
         pub fn get(&self, k: &[u8]) -> Option<&Value> {
-            self.index.get(k).and_then(|&i| self.slots[i].as_ref()).map(|(_, v)| v)
+            self.find(k).and_then(|i| self.slots[i].as_ref()).map(|(_, v)| v)
         }
 
         pub fn insert(&mut self, k: &[u8], v: Value) {
-            if let Some(&i) = self.index.get(k) {
+            if let Some(i) = self.find(k) {
                 if let Some((_, slot)) = &mut self.slots[i] {
                     *slot = v;
                 }
             } else {
                 let key: Rc<[u8]> = Rc::from(k);
-                self.index.insert(key.clone(), self.slots.len());
+                if self.indexed {
+                    self.index.insert(key.clone(), self.slots.len());
+                }
                 self.slots.push(Some((key, v)));
+                if !self.indexed && self.len() > SMALL {
+                    self.build_index();
+                }
             }
         }
 
         pub fn get_mut(&mut self, k: &[u8]) -> Option<&mut Value> {
-            match self.index.get(k) {
-                Some(&i) => self.slots[i].as_mut().map(|(_, v)| v),
+            match self.find(k) {
+                Some(i) => self.slots[i].as_mut().map(|(_, v)| v),
                 None => None,
             }
         }
@@ -619,16 +735,20 @@ pub mod indexmap_lite {
         pub fn clear(&mut self) {
             self.slots.clear();
             self.index.clear();
+            self.indexed = false;
             self.holes = 0;
             self.utf8_keys = None;
         }
 
         pub fn contains(&self, k: &[u8]) -> bool {
-            self.index.contains_key(k)
+            self.find(k).is_some()
         }
 
         pub fn remove(&mut self, k: &[u8]) -> Option<Value> {
-            let i = self.index.remove(k)?;
+            let i = self.find(k)?;
+            if self.indexed {
+                self.index.remove(k);
+            }
             let (_, v) = self.slots[i].take()?;
             self.holes += 1;
             // (holes at the end go at once: a hash used as a stack, or emptied
@@ -647,6 +767,9 @@ pub mod indexmap_lite {
         fn compact(&mut self) {
             self.slots.retain(Option::is_some);
             self.holes = 0;
+            if !self.indexed {
+                return;
+            }
             for (j, (key, _)) in self.slots.iter().flatten().enumerate() {
                 if let Some(i) = self.index.get_mut(key) {
                     *i = j;
