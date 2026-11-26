@@ -576,8 +576,26 @@ impl From<f64> for Value {
 /// crate in.
 pub mod indexmap_lite {
     use super::Value;
-    type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
+    use std::hash::Hasher;
     use std::rc::Rc;
+
+    /// An entry of a hash: its key and value, or a hole a removal left.
+    type Slot = Option<(Rc<[u8]>, Value)>;
+
+    /// The hash of a key in the index (FxHash of its bytes).
+    #[inline]
+    fn key_hash(k: &[u8]) -> u64 {
+        let mut h = rustc_hash::FxHasher::default();
+        h.write(k);
+        h.finish()
+    }
+
+    /// The hash of the key in slot `i` (the index's entries are slot
+    /// numbers: their hashes, when the table grows, come from the slots).
+    #[inline]
+    fn slot_hash(slots: &[Slot], i: usize) -> u64 {
+        slots[i].as_ref().map_or(0, |(k, _)| key_hash(k))
+    }
 
     /// The entries in insertion order. A removal leaves a hole (`None`) in
     /// `slots` instead of shifting the entries after it, which made each
@@ -593,8 +611,9 @@ pub mod indexmap_lite {
     #[derive(Default, Clone, Debug)]
     pub struct IndexMap {
         slots: Vec<Option<(Rc<[u8]>, Value)>>,
-        /// The slot of each key, once `indexed` (empty before).
-        index: HashMap<Rc<[u8]>, usize>,
+        /// The slot of each key, once `indexed` (empty before): slot numbers
+        /// by their key's hash, the keys themselves in `slots` only.
+        index: hashbrown::HashTable<usize>,
         indexed: bool,
         /// The holes in `slots`.
         holes: usize,
@@ -654,11 +673,8 @@ pub mod indexmap_lite {
     impl IndexMap {
         /// An empty hash with room for `n` keys (a dump's tables).
         pub fn with_capacity(n: usize) -> Self {
-            let mut index = HashMap::default();
             let indexed = n > SMALL;
-            if indexed {
-                index.reserve(n);
-            }
+            let index = if indexed { hashbrown::HashTable::with_capacity(n) } else { hashbrown::HashTable::new() };
             IndexMap { slots: Vec::with_capacity(n), index, indexed, holes: 0, blessed: None, utf8_keys: None, ref_text: RefText::default(), version: 0 }
         }
 
@@ -671,7 +687,8 @@ pub mod indexmap_lite {
         #[inline]
         fn find(&self, k: &[u8]) -> Option<usize> {
             if self.indexed {
-                self.index.get(k).copied()
+                let slots = &self.slots;
+                self.index.find(key_hash(k), |&i| matches!(&slots[i], Some((key, _)) if key[..] == *k)).copied()
             } else {
                 // (the length and first byte compared inline: most keys differ
                 // there, without a call to memcmp)
@@ -683,10 +700,12 @@ pub mod indexmap_lite {
         /// Make the index of the slots (the hash grew past SMALL keys).
         fn build_index(&mut self) {
             self.indexed = true;
-            self.index.reserve(self.slots.len());
-            for (j, s) in self.slots.iter().enumerate() {
+            let slots = &self.slots;
+            self.index.clear();
+            self.index.reserve(slots.len(), |&i| slot_hash(slots, i));
+            for (j, s) in slots.iter().enumerate() {
                 if let Some((key, _)) = s {
-                    self.index.insert(key.clone(), j);
+                    self.index.insert_unique(key_hash(key), j, |&i| slot_hash(slots, i));
                 }
             }
         }
@@ -719,7 +738,8 @@ pub mod indexmap_lite {
             } else {
                 let key: Rc<[u8]> = Rc::from(k);
                 if self.indexed {
-                    self.index.insert(key.clone(), self.slots.len());
+                    let slots = &self.slots;
+                    self.index.insert_unique(key_hash(k), slots.len(), |&i| slot_hash(slots, i));
                 }
                 self.slots.push(Some((key, v)));
                 if !self.indexed && self.len() > SMALL {
@@ -764,7 +784,9 @@ pub mod indexmap_lite {
             let i = self.find(k)?;
             self.version += 1;
             if self.indexed {
-                self.index.remove(k);
+                if let Ok(e) = self.index.find_entry(key_hash(k), |&j| j == i) {
+                    e.remove();
+                }
             }
             let (_, v) = self.slots[i].take()?;
             self.holes += 1;
@@ -784,13 +806,9 @@ pub mod indexmap_lite {
         fn compact(&mut self) {
             self.slots.retain(Option::is_some);
             self.holes = 0;
-            if !self.indexed {
-                return;
-            }
-            for (j, (key, _)) in self.slots.iter().flatten().enumerate() {
-                if let Some(i) = self.index.get_mut(key) {
-                    *i = j;
-                }
+            // (the slots moved: the index made anew)
+            if self.indexed {
+                self.build_index();
             }
         }
 

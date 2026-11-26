@@ -1182,14 +1182,38 @@ impl Interp {
 
     /// The memoized binding of the file lexical `sigil name` of `module`.
     pub fn memo_lexical(&mut self, module: &str, sigil: u8, name: &str) -> Option<Binding> {
+        // (first the slot `global_cache` keeps for it: no String-keyed
+        // lookups; it holds while no file lexical changed, as the memo)
+        if let Some(b) = self.cached_lexical(sigil, module, name) {
+            return Some(b);
+        }
         self.check_memos();
-        self.lex_memo.get(module).and_then(|m| m.get(name)).and_then(|v| v.iter().find(|(s, _)| *s == sigil)).map(|(_, b)| b.clone())
+        let b = self.lex_memo.get(module).and_then(|m| m.get(name)).and_then(|v| v.iter().find(|(s, _)| *s == sigil)).map(|(_, b)| b.clone())?;
+        self.cache_lexical(sigil, module, name, &b);
+        Some(b)
     }
 
     /// Memoize the binding of a file lexical (see `memo_lexical`).
     pub fn remember_lexical(&mut self, module: &str, sigil: u8, name: &str, b: Binding) {
         self.check_memos();
-        self.lex_memo.entry(module.to_string()).or_default().entry(name.to_string()).or_default().push((sigil, b));
+        self.lex_memo.entry(module.to_string()).or_default().entry(name.to_string()).or_default().push((sigil, b.clone()));
+        self.cache_lexical(sigil, module, name, &b);
+    }
+
+    /// A file lexical's slot in `global_cache`: an entry like a package
+    /// variable's, told apart by its sigil with the high bit set (no sigil
+    /// has it), its package the module and its count the lexicals'
+    /// (`Globals::lexicals_gen`).
+    fn cached_lexical(&self, sigil: u8, module: &str, name: &str) -> Option<Binding> {
+        match &self.global_cache[Self::global_slot(sigil ^ 0x80, module, name)] {
+            Some(e) if e.gen == self.globals.lexicals_gen && e.sigil == sigil ^ 0x80 && &*e.name == name && &*e.package == module => Some(e.binding.clone()),
+            _ => None,
+        }
+    }
+
+    fn cache_lexical(&mut self, sigil: u8, module: &str, name: &str, binding: &Binding) {
+        let slot = Self::global_slot(sigil ^ 0x80, module, name);
+        self.global_cache[slot] = Some(CachedGlobal { gen: self.globals.lexicals_gen, sigil: sigil ^ 0x80, package: module.into(), name: name.into(), binding: binding.clone() });
     }
 
     /// The memoized scope of file lexicals named `key`.

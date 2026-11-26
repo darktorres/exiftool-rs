@@ -39,6 +39,10 @@ path = "src/lib.rs"
 # FxHash: a fast hash for the interpreter's maps and the Perl hashes (whose
 # order is kept apart, so it changes no output); pure Rust
 rustc-hash = "2"
+# The index of a Perl hash: a table of slot numbers (HashTable), the keys
+# kept once, in the hash's slots, not again in the index; pure Rust. (Its
+# default features: inline-more inlines the lookups.)
+hashbrown = "0.17"
 # Perl-compatible regular expressions on bytes (backreferences, lookahead,
 # /s on binary data), as ExifTool's patterns and magic numbers need.
 pcre2 = "0.2"

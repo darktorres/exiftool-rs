@@ -2592,15 +2592,17 @@ pub fn set_found_tags(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
             if re(r"#$", "").subst(&mut tag, false, |_| Vec::new()) > 0 && options.get("PrintConv").truthy() {
                 by_val = true;
             }
-            let keys: Vec<Value> = tag_hash.keys().into_iter().map(Value::Str).collect();
+            // (`keys %$tagHash`, made only where a branch below needs it: a
+            // tag found by its name, the usual case, does not)
+            let keys = |h: &Value| -> Vec<Value> { h.keys().into_iter().map(Value::Str).collect() };
             if !tag_hash.get(req_tag.to_bytes()).is_undef() && !do_dups {
                 matches = vec![tag.clone()];
             } else if re(r"^(\*|all)$", "i").is_match(&tag) {
                 // tag name of '*' or 'all' matches all tags
                 if do_dups || all_grp {
-                    matches = keys.into_iter().filter(|k| !re("#", "").is_match(k)).collect();
+                    matches = keys(&tag_hash).into_iter().filter(|k| !re("#", "").is_match(k)).collect();
                 } else {
-                    matches = keys.into_iter().filter(|k| !re(" ", "").is_match(k)).collect();
+                    matches = keys(&tag_hash).into_iter().filter(|k| !re(" ", "").is_match(k)).collect();
                 }
                 if matches.is_empty() {
                     continue; // don't want entry in list for '*' tag
@@ -2614,7 +2616,7 @@ pub fn set_found_tags(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
                 if do_dups || all_grp {
                     tag = pl::concat(&tag, &pl::s(r"( \(.*)?"));
                 }
-                matches = grep_re(&re_full("^", &tag, "$", "i")?, &keys);
+                matches = grep_re(&re_full("^", &tag, "$", "i")?, &keys(&tag_hash));
                 if matches.is_empty() {
                     continue; // don't want entry in list for wildcard tags
                 }
@@ -2623,11 +2625,11 @@ pub fn set_found_tags(it: &mut Interp, a: Vec<Value>, want: Want) -> ER<Vec<Valu
                 tr(&mut tag, b"-_A-Za-z0-9", b"", "dc"); // sterilize
                 // must also look for tags like "Tag (1)"
                 // (but be sure not to match temporary ValueConv entries like "Tag #")
-                matches = grep_re(&re_full("^", &tag, r"( \(|$)", "i")?, &keys);
+                matches = grep_re(&re_full("^", &tag, r"( \(|$)", "i")?, &keys(&tag_hash));
             } else if re(r"^[-\w]+$", "").is_match(&tag) {
                 // find first matching value
                 // (use in list context to return value instead of count)
-                matches = grep_re(&re_full("^", &tag, "$", "i")?, &keys).into_iter().take(1).collect();
+                matches = grep_re(&re_full("^", &tag, "$", "i")?, &keys(&tag_hash)).into_iter().take(1).collect();
             } else {
                 let msg = pl::concat(&pl::concat(&pl::s("Invalid tag name '"), &tag), &pl::s("'"));
                 warn(it, vec![slf.clone(), msg], Want::Scalar)?;

@@ -198,7 +198,7 @@ fn print_to(it: &mut Interp, out: &Value, list: Vec<Value>) -> ER<()> {
 
 /// The lexical scope an eval site of ExifTool.pm sees above its sub: the
 /// file's own `my` variables.
-fn file_scope(it: &mut Interp) -> Rc<Scope> {
+fn file_lexicals(it: &mut Interp) -> Rc<Scope> {
     const LEXICALS: &[(u8, &str)] = &[
         (b'@', "writeTypes"),
         (b'%', "writeTypes"),
@@ -236,7 +236,7 @@ fn file_scope(it: &mut Interp) -> Rc<Scope> {
     // (made once, then each eval site gets a scope of its own below it)
     const KEY: &str = "Image::ExifTool <eval sites>";
     if let Some(s) = it.memo_scope(KEY) {
-        return Scope::new(Some(s));
+        return s;
     }
     let scope = Scope::new(None);
     for (sigil, name) in LEXICALS {
@@ -244,7 +244,12 @@ fn file_scope(it: &mut Interp) -> Rc<Scope> {
         scope.declare(*sigil, name, b);
     }
     it.remember_scope(KEY, scope.clone());
-    Scope::new(Some(scope))
+    scope
+}
+
+/// A scope of its own below the file's lexicals (`file_lexicals`).
+fn file_scope(it: &mut Interp) -> Rc<Scope> {
+    Scope::new(Some(file_lexicals(it)))
 }
 
 /// Bind a lexical scalar of the sub in an eval scope.
@@ -933,6 +938,45 @@ fn eval_scope(it: &mut Interp) -> Rc<Scope> {
     Scope::new(Some(parent))
 }
 
+thread_local! {
+    /// The scope of the last ReusedScope, kept for the next one when
+    /// nothing else holds it (Scope::renewed).
+    static SPARE_SCOPE: RefCell<Option<Rc<Scope>>> = const { RefCell::new(None) };
+}
+
+/// An eval scope (`eval_scope`) made anew from the last one done with, for
+/// the eval sites run for every tag (conditions, RawConv, ValueConv): its
+/// room kept, not a new scope per tag. Given back when dropped, its
+/// variables let go, unless something else still holds it (a closure the
+/// code made).
+struct ReusedScope(Rc<Scope>);
+
+impl ReusedScope {
+    fn new(it: &mut Interp) -> ReusedScope {
+        // (directly below the file's lexicals: the scope eval_scope puts
+        // between them, empty, changes no lookup)
+        let parent = file_lexicals(it);
+        ReusedScope(Scope::renewed(SPARE_SCOPE.with(|s| s.borrow_mut().take()), &parent))
+    }
+}
+
+impl std::ops::Deref for ReusedScope {
+    type Target = Rc<Scope>;
+    fn deref(&self) -> &Rc<Scope> {
+        &self.0
+    }
+}
+
+impl Drop for ReusedScope {
+    fn drop(&mut self) {
+        if Rc::strong_count(&self.0) == 1 {
+            self.0.clear();
+            let s = self.0.clone();
+            SPARE_SCOPE.with(|spare| *spare.borrow_mut() = Some(s));
+        }
+    }
+}
+
 /// `tr/-_a-zA-Z0-9//dc`: remove illegal characters.
 fn clean_name(v: &Value) -> Value {
     let b: Vec<u8> = v.to_bytes().iter().copied().filter(|c| *c == b'-' || *c == b'_' || c.is_ascii_alphanumeric()).collect();
@@ -1143,7 +1187,7 @@ fn get_tag_info_impl(it: &mut Interp, a: Vec<Value>) -> ER<Value> {
             let saved = local_sig_warn(it);
             set_eval_warning(it, Value::Undef);
             //### eval Condition ($self, [$valPt, $format, $count])
-            let scope = eval_scope(it);
+            let scope = ReusedScope::new(it);
             scope.scalar("self", self_.clone());
             scope.scalar("tagTablePtr", tag_table_ptr.clone());
             scope.scalar("tagID", tag_id.clone());
@@ -1444,7 +1488,7 @@ pub fn handle_tag(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
                     } else {
                         // NOTE: RawConv is evaluated in Writer.pl and twice in ExifTool.pm
                         //### eval RawConv ($self, $val, $tag, $tagInfo, $priority, @grps)
-                        let scope = eval_scope(it);
+                        let scope = ReusedScope::new(it);
                         scope.scalar("self", self_.clone());
                         scope.scalar("tagTablePtr", tag_table_ptr.clone());
                         let tag_c = scope.scalar("tag", tag.clone());
@@ -1496,7 +1540,7 @@ pub fn handle_tag(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<Value>> {
             }
             if subdir.get("Start").truthy() {
                 //### eval Start ($valuePtr)
-                let scope = eval_scope(it);
+                let scope = ReusedScope::new(it);
                 scope.scalar("self", self_.clone());
                 scope.scalar("tagTablePtr", tag_table_ptr.clone());
                 scope.scalar("tag", tag.clone());
@@ -1685,7 +1729,7 @@ fn found_tag_impl(it: &mut Interp, a: Vec<Value>) -> ER<Value> {
                 let val = value.clone(); // do this so eval can use $val
                 // NOTE: RawConv is also evaluated in Writer.pl
                 //### eval RawConv ($self, $val, $tag, $tagInfo, $priority, @grps)
-                let scope = eval_scope(it);
+                let scope = ReusedScope::new(it);
                 scope.scalar("self", self_.clone());
                 let tag_info_c = scope.scalar("tagInfo", tag_info.clone());
                 scope.scalar("value", value.clone());
@@ -1953,8 +1997,9 @@ pub fn process_binary_data(it: &mut Interp, a: Vec<Value>, _w: Want) -> ER<Vec<V
     // prepare list of tag numbers to extract
     let tags: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
     let (top_index, bin_val) = (cell(Value::Undef), cell(Value::Undef));
+    // (each key's number found once: ops::sort_by_num_key)
     let num_sort = |v: &mut Vec<Value>, key: &dyn Fn(&Value) -> Value| {
-        v.sort_by(|x, y| ops::num_cmp(&key(x), &key(y)).unwrap_or(std::cmp::Ordering::Equal));
+        ops::sort_by_num_key(v, key);
     };
     if pl::gt(&g(&unknown), &n(1)) && !ttp.get("FIRST_ENTRY").is_undef() {
         // don't create a stupid number of tags if data is huge
