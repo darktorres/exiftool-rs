@@ -621,7 +621,10 @@ pub mod indexmap_lite {
     /// only for that address and class, so a `bless` or a hash moved into
     /// another container makes it anew; a copy of the hash starts without it.
     #[derive(Default)]
-    pub struct RefText(std::cell::RefCell<Option<(usize, Option<Rc<str>>, Rc<[u8]>)>>);
+    pub struct RefText(std::cell::RefCell<Option<RefTextEntry>>);
+
+    /// (the address and class the text was made for, the text)
+    type RefTextEntry = (usize, Option<Rc<str>>, Rc<[u8]>);
 
     impl Clone for RefText {
         fn clone(&self) -> Self {

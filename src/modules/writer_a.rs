@@ -1059,15 +1059,22 @@ struct LookupMemo;
 /// the value's bytes and whether a character string)
 type LookupKey = (usize, u64, u64, Rc<[u8]>, bool);
 
+/// The conversion hash, held weakly.
+type WeakHash = std::rc::Weak<RefCell<crate::perl::value::Hash>>;
+
+/// A kept result: the hash it was found in, the key found and the flag of
+/// multiple matches.
+type LookupResult = (WeakHash, Value, Value);
+
 thread_local! {
-    static LOOKUPS: RefCell<rustc_hash::FxHashMap<LookupKey, (std::rc::Weak<RefCell<crate::perl::value::Hash>>, Value, Value)>> = Default::default();
+    static LOOKUPS: RefCell<rustc_hash::FxHashMap<LookupKey, LookupResult>> = Default::default();
 }
 
 impl LookupMemo {
     /// (the most results kept: the cache starts over when full)
     const MAX: usize = 1 << 14;
 
-    fn key(conv: &Value, ignore: &Value, val: &Value) -> Option<(LookupKey, std::rc::Weak<RefCell<crate::perl::value::Hash>>)> {
+    fn key(conv: &Value, ignore: &Value, val: &Value) -> Option<(LookupKey, WeakHash)> {
         let (Value::HashRef(h), Value::HashRef(i)) = (conv, ignore) else { return None };
         let (bytes, chars) = match val {
             Value::Str(s) => (s.clone(), false),
@@ -1078,14 +1085,14 @@ impl LookupMemo {
         Some(((Rc::as_ptr(h) as usize, h.borrow().version(), i.borrow().version(), bytes, chars), Rc::downgrade(h)))
     }
 
-    fn get((key, hash): &(LookupKey, std::rc::Weak<RefCell<crate::perl::value::Hash>>)) -> Option<(Value, Value)> {
+    fn get((key, hash): &(LookupKey, WeakHash)) -> Option<(Value, Value)> {
         LOOKUPS.with(|m| match m.borrow().get(key) {
             Some((w, v, multi)) if w.ptr_eq(hash) && w.strong_count() > 0 => Some((v.clone(), multi.clone())),
             _ => None,
         })
     }
 
-    fn set((key, hash): (LookupKey, std::rc::Weak<RefCell<crate::perl::value::Hash>>), val: &Value, multi: &Value) {
+    fn set((key, hash): (LookupKey, WeakHash), val: &Value, multi: &Value) {
         LOOKUPS.with(|m| {
             let mut m = m.borrow_mut();
             if m.len() >= Self::MAX {

@@ -2092,7 +2092,9 @@ pub(crate) fn write_xmp_v(it: &mut Interp, et: &Value, dir_info: &Value, tag_tab
     let mut path_list = keys(&capture);
     // (type_first_cmp, each path's forms found once: the same comparisons)
     let t = re(r"rdf:type$", "");
-    let mut keyed: Vec<(bool, Rc<[u8]>, Rc<[u8]>, Value)> = path_list
+    // (whether it ends in rdf:type, its bytes, them without that, the path)
+    type Keyed = (bool, Rc<[u8]>, Rc<[u8]>, Value);
+    let mut keyed: Vec<Keyed> = path_list
         .drain(..)
         .map(|p| {
             let is_type = t.is_match(&p);

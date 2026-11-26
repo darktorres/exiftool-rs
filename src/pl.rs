@@ -127,6 +127,9 @@ pub struct Re(Rc<PerlRegex>);
 /// its text, then of its flags.
 type LiteralKey = (usize, usize, usize, usize);
 
+/// A slot of `re`'s first cache: a pattern and its key.
+type LiteralSlot = Option<(LiteralKey, Rc<PerlRegex>)>;
+
 /// `qr/PAT/FLAGS`: dies like perl on a bad pattern.
 pub fn re(pat: &'static str, flags: &'static str) -> Re {
     thread_local! {
@@ -135,7 +138,7 @@ pub fn re(pat: &'static str, flags: &'static str) -> Re {
         static BY_ADDR: std::cell::RefCell<rustc_hash::FxHashMap<LiteralKey, Rc<PerlRegex>>> = Default::default();
         /// `BY_ADDR` before its hash, direct-mapped by the same key: a
         /// pattern a native matches over and over is one slot away.
-        static L1: std::cell::RefCell<Vec<Option<(LiteralKey, Rc<PerlRegex>)>>> = std::cell::RefCell::new(vec![None; RE_L1]);
+        static L1: std::cell::RefCell<Vec<LiteralSlot>> = std::cell::RefCell::new(vec![None; RE_L1]);
     }
     let key = (pat.as_ptr() as usize, pat.len(), flags.as_ptr() as usize, flags.len());
     let slot = ((key.0 >> 3) ^ (key.0 >> 13) ^ key.2) & (RE_L1 - 1);
